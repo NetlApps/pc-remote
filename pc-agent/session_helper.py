@@ -32,7 +32,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-APP_VERSION = "1.1.4"
+APP_VERSION = "1.1.5"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_PATH = os.path.join(BASE_DIR, "session_helper.log")
@@ -44,6 +44,10 @@ BT_APP_NAME = "Bluetooth Audio Receiver"
 BT_APP_ID_FALLBACK = "55746MarkSmirnov.BluetoothAudioReveicer_xwrbx6997tsfc!App"
 BT_OPEN_BUTTON_ID = "OpenAudioPlaybackConnectionButtonButton"
 BT_CLOSE_BUTTON_ID = "CloseAudioPlaybackConnectionButtonButton"
+WARP_APP_NAME = "WARP AutoContinue"
+WARP_EXE_NAME = "WARP AutoContinue.exe"
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SW_SHOWMINNOACTIVE = 7
 
 CONFIG = {}
 CATALOG_LOCK = threading.Lock()
@@ -900,6 +904,212 @@ def launch_app(app_id):
 
 
 # --------------------------------------------------------------------------
+# WARP AutoContinue (программа пользователя)
+# --------------------------------------------------------------------------
+
+
+def warp_path_candidates():
+    configured = str(CONFIG.get("warp_app") or "").strip()
+    candidates = []
+    if configured:
+        candidates.append(os.path.expandvars(os.path.expanduser(configured)))
+    home = os.path.expanduser("~")
+    if home:
+        folders = (
+            "Desktop",
+            os.path.join("OneDrive", "Desktop"),
+            os.path.join("OneDrive", "Рабочий стол"),
+            "Рабочий стол",
+        )
+        candidates.extend(os.path.join(home, folder, WARP_EXE_NAME) for folder in folders)
+    return candidates
+
+
+def find_warp_path():
+    for path in warp_path_candidates():
+        if path and os.path.isfile(path):
+            return path
+    return ""
+
+
+def process_images():
+    """Возвращает список (pid, полный путь к exe) для процессов пользователя."""
+    if not IS_WINDOWS:
+        return []
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        psapi.EnumProcesses.argtypes = [
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        psapi.EnumProcesses.restype = wintypes.BOOL
+    except Exception:  # noqa: BLE001
+        return []
+
+    capacity = 1024
+    count = 0
+    pids = None
+    while capacity <= 65536:
+        pids = (wintypes.DWORD * capacity)()
+        needed = wintypes.DWORD()
+        if not psapi.EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(needed)):
+            return []
+        count = int(needed.value) // ctypes.sizeof(wintypes.DWORD)
+        if count < capacity:
+            break
+        capacity *= 2
+
+    images = []
+    if pids is None:
+        return images
+    for index in range(count):
+        pid = int(pids[index])
+        if pid <= 0:
+            continue
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            continue
+        try:
+            size = wintypes.DWORD(1024)
+            buffer = ctypes.create_unicode_buffer(size.value)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+                images.append((pid, buffer.value))
+        finally:
+            kernel32.CloseHandle(handle)
+    return images
+
+
+def warp_pids():
+    target = find_warp_path()
+    target_path = os.path.normcase(os.path.abspath(target)) if target else ""
+    exe_name = WARP_EXE_NAME.lower()
+    pids = []
+    for pid, image in process_images():
+        image_path = os.path.normcase(os.path.abspath(image)) if image else ""
+        if not image_path:
+            continue
+        if image_path == target_path or os.path.basename(image_path) == exe_name:
+            pids.append(pid)
+    return pids
+
+
+def warp_status():
+    path = find_warp_path()
+    pids = warp_pids()
+    return {
+        "ok": True,
+        "name": WARP_APP_NAME,
+        "running": bool(pids),
+        "available": bool(path or pids),
+        "pid": pids[0] if pids else None,
+        "pids": pids,
+        "path": path,
+    }
+
+
+def start_warp():
+    status = warp_status()
+    if status["running"]:
+        return True, "WARP AutoContinue уже работает", status
+    path = status["path"]
+    if not path:
+        return False, "WARP AutoContinue не найден на ПК", status
+    try:
+        options = {
+            "cwd": os.path.dirname(path),
+            "close_fds": True,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if IS_WINDOWS:
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = SW_SHOWMINNOACTIVE
+            options["startupinfo"] = startupinfo
+        process = subprocess.Popen([path], **options)
+    except Exception as error:  # noqa: BLE001
+        log.error("Не удалось запустить WARP AutoContinue: %s", error)
+        return False, "Не удалось запустить: " + str(error), status
+    for _ in range(24):
+        time.sleep(0.25)
+        status = warp_status()
+        if status["running"]:
+            log.info("WARP AutoContinue запущен (PID %s)", status["pid"])
+            return True, "WARP AutoContinue включён", status
+        if process.poll() is not None:
+            break
+    log.warning("WARP AutoContinue не появился после запуска")
+    return False, "Программа не запустилась", warp_status()
+
+
+def stop_warp():
+    status = warp_status()
+    if not status["running"]:
+        return True, "WARP AutoContinue уже выключен", status
+    for pid in status["pids"]:
+        try:
+            subprocess.run(
+                ["taskkill.exe", "/PID", str(pid)],
+                capture_output=True,
+                timeout=10,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception as error:  # noqa: BLE001
+            log.warning("taskkill %s: %s", pid, error)
+    deadline = time.time() + 4.0
+    while time.time() < deadline:
+        time.sleep(0.25)
+        status = warp_status()
+        if not status["running"]:
+            log.info("WARP AutoContinue закрыт")
+            return True, "WARP AutoContinue выключен", status
+    for pid in status["pids"]:
+        try:
+            subprocess.run(
+                ["taskkill.exe", "/F", "/PID", str(pid)],
+                capture_output=True,
+                timeout=10,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception as error:  # noqa: BLE001
+            log.warning("taskkill /F %s: %s", pid, error)
+    time.sleep(0.4)
+    status = warp_status()
+    if status["running"]:
+        return False, "Не удалось закрыть WARP AutoContinue", status
+    log.info("WARP AutoContinue закрыт принудительно")
+    return True, "WARP AutoContinue выключен", status
+
+
+def warp_control(action):
+    action = str(action or "toggle").strip().lower()
+    if action == "status":
+        return True, "", warp_status()
+    if action == "toggle":
+        action = "stop" if warp_status()["running"] else "start"
+    if action == "start":
+        return start_warp()
+    if action == "stop":
+        return stop_warp()
+    return False, "Неизвестное действие", warp_status()
+
+
+# --------------------------------------------------------------------------
 # Bluetooth Audio Receiver (UWP)
 # --------------------------------------------------------------------------
 
@@ -1270,6 +1480,19 @@ class SessionHandler(BaseHTTPRequestHandler):
                 data = self.read_json()
                 ok, message = launch_app(str(data.get("id") or ""))
                 self.send_json(200 if ok else 400, {"ok": ok, "message": message, "error": None if ok else message})
+                return
+
+            if path == "/warp" and method == "GET":
+                self.send_json(200, warp_status())
+                return
+
+            if path == "/warp" and method == "POST":
+                data = self.read_json()
+                ok, message, status = warp_control(data.get("action"))
+                self.send_json(
+                    200 if ok else 500,
+                    {**status, "ok": ok, "message": message, "error": None if ok else message},
+                )
                 return
 
             if path == "/bt" and method == "POST":

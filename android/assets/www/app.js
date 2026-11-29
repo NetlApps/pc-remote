@@ -150,6 +150,16 @@
       error: '',
       lastAt: 0,
     },
+    warp: {
+      loading: false,
+      busy: false,
+      pending: '',
+      known: false,
+      running: false,
+      available: false,
+      pid: null,
+      error: '',
+    },
     update: {
       checking: false,
       downloading: false,
@@ -587,6 +597,9 @@
       if (sessionReady() && !state.monitor.known) {
         refreshMonitorState({ silent: true });
       }
+      if (sessionReady() && !state.warp.known) {
+        refreshWarp({ silent: true });
+      }
     } catch (error) {
       state.online = false;
       state.info = null;
@@ -701,6 +714,7 @@
     els.netHint.classList.toggle('warn', notes.some((note) => note.startsWith('⚠')));
 
     renderBt();
+    renderWarp();
     renderUpdate();
     renderMonitor();
   }
@@ -1577,6 +1591,138 @@
   }
 
   // ------------------------------------------------------------------
+  // WARP AutoContinue
+  // ------------------------------------------------------------------
+
+  function warpSupported() {
+    if (!state.info) return false;
+    if (!versionAtLeast(state.info.agent_version, '1.1.5')) return false;
+    const session = state.info.session;
+    return Boolean(session && session.ok && versionAtLeast(session.version, '1.1.5'));
+  }
+
+  async function refreshWarp(options = {}) {
+    if (!state.online) {
+      state.warp.known = false;
+      state.warp.running = false;
+      state.warp.available = false;
+      state.warp.pid = null;
+      state.warp.error = '';
+      renderWarp();
+      return;
+    }
+    if (!warpSupported()) {
+      state.warp.known = false;
+      state.warp.running = false;
+      state.warp.available = false;
+      state.warp.pid = null;
+      state.warp.error = '';
+      renderWarp();
+      return;
+    }
+    if (state.warp.loading || state.warp.busy) return;
+    state.warp.loading = true;
+    renderWarp();
+    try {
+      const data = await apiRequest(state.settings, '/warp', 'GET', null, 8000);
+      state.warp.known = true;
+      state.warp.running = Boolean(data.running);
+      state.warp.available = Boolean(data.available || data.running);
+      state.warp.pid = data.pid || null;
+      state.warp.error = '';
+    } catch (error) {
+      state.warp.known = false;
+      state.warp.running = false;
+      state.warp.available = false;
+      state.warp.pid = null;
+      state.warp.error = error.message || 'Не удалось проверить';
+      if (options.manual) showToast(state.warp.error, 'error', 4000);
+    } finally {
+      state.warp.loading = false;
+      renderWarp();
+    }
+  }
+
+  async function toggleWarp() {
+    if (state.warp.busy || state.warp.loading || !state.online || !warpSupported()) return;
+    const action = state.warp.running ? 'stop' : 'start';
+    const previous = state.warp.running;
+    state.warp.busy = true;
+    state.warp.pending = action;
+    state.warp.running = action === 'start';
+    state.warp.error = '';
+    renderWarp();
+    try {
+      const data = await apiRequest(state.settings, '/warp', 'POST', { action }, 22000);
+      state.warp.known = true;
+      state.warp.running = Boolean(data.running);
+      state.warp.available = Boolean(data.available || data.running);
+      state.warp.pid = data.pid || null;
+      state.warp.error = '';
+      vibrate(30);
+      showToast(
+        data.message ||
+          (action === 'start' ? 'WARP AutoContinue включён' : 'WARP AutoContinue выключен')
+      );
+    } catch (error) {
+      state.warp.running = previous;
+      state.warp.error = error.message || 'Команда не выполнена';
+      showToast(state.warp.error, 'error', 4500);
+    } finally {
+      state.warp.busy = false;
+      state.warp.pending = '';
+      renderWarp();
+    }
+  }
+
+  function renderWarp() {
+    if (!els.warpToggle) return;
+    const supported = warpSupported();
+    const warp = state.warp;
+    const busy = warp.busy || warp.loading;
+    let text = 'Проверяю…';
+    let className = 'warp-state';
+    if (!state.online) {
+      text = 'ПК не отвечает';
+      className += ' off';
+    } else if (!supported) {
+      text = 'Обновите агент на ПК до 1.1.5';
+      className += ' warn';
+    } else if (warp.error) {
+      text = warp.error;
+      className += ' error';
+    } else if (warp.busy) {
+      text = warp.pending === 'start' ? 'Включаю…' : 'Выключаю…';
+      className += ' checking';
+    } else if (warp.loading && !warp.known) {
+      text = 'Проверяю…';
+      className += ' checking';
+    } else if (!warp.known) {
+      text = 'Нет данных';
+    } else if (warp.running) {
+      text = 'Работает' + (warp.pid ? ' · PID ' + warp.pid : '');
+      className += ' on';
+    } else if (warp.available) {
+      text = 'Остановлен';
+    } else {
+      text = 'Не найден на ПК';
+      className += ' off';
+    }
+    els.warpState.textContent = text;
+    els.warpState.className = className;
+    els.warpToggle.checked = Boolean(warp.running);
+    els.warpToggle.disabled =
+      !supported ||
+      busy ||
+      !state.online ||
+      Boolean(warp.error) ||
+      (warp.known && !warp.available && !warp.running);
+    if (els.warpPanel) {
+      els.warpPanel.classList.toggle('running', supported && Boolean(warp.running));
+    }
+  }
+
+  // ------------------------------------------------------------------
   // Bluetooth Audio Receiver
   // ------------------------------------------------------------------
 
@@ -2111,6 +2257,9 @@
       'appsBtn',
       'hotkeysBtn',
       'muteBtn',
+      'warpPanel',
+      'warpState',
+      'warpToggle',
       'btState',
       'btCheckedAt',
       'btRefresh',
@@ -2308,6 +2457,7 @@
     els.btRefresh.addEventListener('click', () => refreshBt(true));
     els.btOpen.addEventListener('click', () => btAction('open'));
     els.btClose.addEventListener('click', () => btAction('close'));
+    els.warpToggle.addEventListener('change', toggleWarp);
 
     els.updateBanner.addEventListener('click', () => {
       openSettings();
@@ -2331,6 +2481,7 @@
       if (!document.hidden && state.appVisible && state.settings.ip && state.settings.token) {
         refreshStatus({ silent: true });
         refreshMonitorState({ silent: true });
+        refreshWarp({ silent: true });
       }
     });
   }
@@ -2341,6 +2492,7 @@
     if (state.settings.ip && state.settings.token) {
       refreshStatus({ silent: true });
       refreshMonitorState({ silent: true });
+      refreshWarp({ silent: true });
     }
   };
 
@@ -2379,7 +2531,7 @@
     renderShutdownTimer();
 
     try {
-      state.currentVersion = Bridge.getVersion() || '1.1.4';
+      state.currentVersion = Bridge.getVersion() || '1.1.5';
       state.currentVersionCode = Number(Bridge.getVersionCode() || 0) || 0;
       els.appVersion.textContent = state.currentVersion;
     } catch (error) {
@@ -2398,6 +2550,7 @@
       if (!state.appVisible || document.hidden || state.busy) return;
       refreshStatus({ silent: true });
       refreshMonitorState({ silent: true });
+      refreshWarp({ silent: true });
     }, 10000);
 
     setInterval(() => {

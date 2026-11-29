@@ -138,6 +138,24 @@
       </button>
     </section>
 
+    <section id="warpPanel" class="panel warp-panel" aria-label="WARP AutoContinue">
+      <div class="warp-row">
+        <span class="warp-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13 2.5 5.5 13H10l-1 8.5L17.5 11H13z"></path>
+          </svg>
+        </span>
+        <div class="warp-copy">
+          <h2>WARP AutoContinue</h2>
+          <p id="warpState" class="warp-state">Проверяю…</p>
+        </div>
+        <label class="switch" aria-label="Включить или выключить WARP AutoContinue">
+          <input id="warpToggle" type="checkbox" role="switch">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </label>
+      </div>
+    </section>
+
     <section class="panel media-panel" aria-label="Звук и медиа">
       <div class="panel-head">
         <div>
@@ -262,7 +280,7 @@
       <p id="btCheckedAt" class="bt-checked-at" hidden></p>
     </section>
 
-    <p class="footer">Домашняя сеть · приложение <span id="appVersion">1.1.4</span></p>
+    <p class="footer">Домашняя сеть · приложение <span id="appVersion">1.1.5</span></p>
   </main>
 
   <div id="sheetBackdrop" class="backdrop" hidden></div>

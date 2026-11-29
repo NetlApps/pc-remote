@@ -1286,6 +1286,142 @@ svg {
   text-transform: uppercase;
 }
 
+/* WARP AutoContinue ------------------------------------------------------ */
+
+.warp-panel {
+  padding: 13px 16px;
+}
+
+.warp-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.warp-icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  flex: 0 0 auto;
+  border-radius: 13px;
+  color: var(--green);
+  background: var(--green-soft);
+  border: 1px solid rgba(52, 211, 153, 0.25);
+  transition: box-shadow 0.2s ease;
+}
+
+.warp-icon svg {
+  width: 21px;
+  height: 21px;
+}
+
+.warp-panel.running .warp-icon {
+  box-shadow: 0 0 22px rgba(52, 211, 153, 0.22);
+}
+
+.warp-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.warp-copy h2 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.005em;
+}
+
+.warp-state {
+  margin: 2px 0 0;
+  overflow: hidden;
+  color: var(--muted-dim);
+  font-size: 11.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.warp-state.on {
+  color: var(--green);
+}
+
+.warp-state.error {
+  color: var(--red);
+}
+
+.warp-state.warn {
+  color: var(--amber);
+}
+
+.warp-state.checking {
+  color: var(--cyan);
+}
+
+.switch {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+}
+
+.switch input {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.switch-track {
+  position: relative;
+  display: block;
+  width: 48px;
+  height: 28px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+  border: 1px solid var(--line-strong);
+  transition: background 0.2s ease, border-color 0.2s ease;
+}
+
+.switch-thumb {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #cbd5e1;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  transition: transform 0.2s ease, background 0.2s ease;
+}
+
+.switch input:checked + .switch-track {
+  background: var(--green-soft);
+  border-color: rgba(52, 211, 153, 0.55);
+}
+
+.switch input:checked + .switch-track .switch-thumb {
+  background: var(--green);
+  transform: translateX(20px);
+}
+
+.switch input:disabled + .switch-track {
+  opacity: 0.45;
+}
+
+.switch input:disabled {
+  cursor: default;
+}
+
+.switch input:focus-visible + .switch-track {
+  outline: 2px solid rgba(56, 189, 248, 0.7);
+  outline-offset: 2px;
+}
+
 .volume-control {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

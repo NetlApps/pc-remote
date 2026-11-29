@@ -31,7 +31,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-APP_VERSION = "1.1.4"
+APP_VERSION = "1.1.5"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_PATH = os.path.join(BASE_DIR, "pc_agent.log")
@@ -692,6 +692,10 @@ class AgentHandler(BaseHTTPRequestHandler):
             self.proxy("GET", "/monitor_state", timeout=12)
             return
 
+        if path == "/warp" and method == "GET":
+            self.proxy("GET", "/warp", timeout=12)
+            return
+
         if method == "POST" and path in (
             "/volume",
             "/media",
@@ -700,6 +704,7 @@ class AgentHandler(BaseHTTPRequestHandler):
             "/monitor_on",
             "/launch",
             "/bt",
+            "/warp",
         ):
             try:
                 payload = self.read_json_body()
@@ -714,6 +719,7 @@ class AgentHandler(BaseHTTPRequestHandler):
                 "/monitor_on": 12,
                 "/launch": 20,
                 "/bt": 40,
+                "/warp": 25,
             }
             log.info("Команда %s с %s", path, client)
             self.proxy("POST", path, payload=payload, timeout=timeouts[path])
