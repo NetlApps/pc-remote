@@ -12,6 +12,7 @@ import argparse
 import ctypes
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import logging
@@ -31,7 +32,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-APP_VERSION = "1.1.5"
+APP_VERSION = "1.1.6"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_PATH = os.path.join(BASE_DIR, "pc_agent.log")
@@ -104,6 +105,7 @@ FAILURES = {}
 FAILURES_LOCK = threading.Lock()
 MAX_FAILURES = 10
 FAILURE_WINDOW = 60
+MAX_UPLOAD_BYTES = 32 * 1024 * 1024 * 1024
 
 log = logging.getLogger("pcremote")
 
@@ -589,6 +591,119 @@ class AgentHandler(BaseHTTPRequestHandler):
         code, result = session_request(method, path, payload=payload, timeout=timeout)
         self.send_json(code, result)
 
+    def session_connection(self, timeout=60):
+        port = int(CONFIG.get("session_port", 8767))
+        return http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+
+    def proxy_download(self, path_query):
+        connection = None
+        started = False
+        try:
+            connection = self.session_connection(timeout=60)
+            connection.request(
+                "GET",
+                path_query,
+                headers={
+                    "Accept": "application/octet-stream",
+                    "X-Session-Secret": session_secret(),
+                },
+            )
+            response = connection.getresponse()
+            if response.status != 200:
+                raw = response.read(65536)
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                    if not isinstance(data, dict):
+                        raise ValueError("bad error payload")
+                except (ValueError, UnicodeDecodeError):
+                    data = {"ok": False, "error": "Помощник не смог отдать файл"}
+                self.send_json(response.status, data)
+                return
+            self.send_response(200)
+            started = True
+            self.send_cors()
+            for header in (
+                "Content-Type",
+                "Content-Length",
+                "Content-Disposition",
+                "X-File-Name",
+                "X-File-Size",
+            ):
+                value = response.getheader(header)
+                if value:
+                    self.send_header(header, value)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            while True:
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            log.info("Скачивание файла прервано клиентом")
+        except (OSError, http.client.HTTPException) as error:
+            log.warning("Не удалось скачать файл через помощника: %s", error)
+            if not started:
+                self.send_json(503, {"ok": False, "error": "Помощник сессии недоступен"})
+        finally:
+            if connection is not None:
+                connection.close()
+
+    def proxy_upload(self, path_query):
+        length_header = self.headers.get("Content-Length")
+        if length_header is None:
+            self.send_json(411, {"ok": False, "error": "Не указан размер файла"})
+            return
+        try:
+            length = int(length_header)
+        except ValueError:
+            self.send_json(400, {"ok": False, "error": "Неверный размер файла"})
+            return
+        if length < 0 or length > MAX_UPLOAD_BYTES:
+            self.send_json(413, {"ok": False, "error": "Файл слишком большой"})
+            return
+        connection = None
+        try:
+            connection = self.session_connection(timeout=120)
+            connection.putrequest(
+                "POST", path_query, skip_host=True, skip_accept_encoding=True
+            )
+            connection.putheader("Host", "127.0.0.1")
+            connection.putheader("X-Session-Secret", session_secret())
+            connection.putheader(
+                "Content-Type",
+                self.headers.get("Content-Type") or "application/octet-stream",
+            )
+            connection.putheader("Content-Length", str(length))
+            connection.endheaders()
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(262144, remaining))
+                if not chunk:
+                    raise ConnectionError("тело запроса оборвалось")
+                connection.send(chunk)
+                remaining -= len(chunk)
+            response = connection.getresponse()
+            raw = response.read(65536)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("bad upload payload")
+            except (ValueError, UnicodeDecodeError):
+                data = {"ok": False, "error": "Помощник вернул некорректный ответ"}
+            self.send_json(response.status, data)
+        except (BrokenPipeError, ConnectionResetError):
+            log.info("Загрузка файла прервана клиентом")
+        except Exception as error:  # noqa: BLE001 — ошибка загрузки не должна ронять агент
+            log.error("Ошибка загрузки файла: %s", error)
+            try:
+                self.send_json(503, {"ok": False, "error": "Не удалось сохранить файл на ПК"})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        finally:
+            if connection is not None:
+                connection.close()
+
     def handle_request(self, method):
         client = self.client_address[0]
         parsed = urlsplit(self.path)
@@ -679,6 +794,24 @@ class AgentHandler(BaseHTTPRequestHandler):
         if path == "/screenshot" and method == "GET":
             log.info("Скриншот экрана с %s", client)
             self.proxy("GET", "/screenshot", timeout=45)
+            return
+
+        if path == "/files" and method == "GET":
+            log.info("Список файлов с %s", client)
+            target = path + (("?" + parsed.query) if parsed.query else "")
+            self.proxy("GET", target, timeout=30)
+            return
+
+        if path == "/file" and method == "GET":
+            log.info("Скачивание файла на %s", client)
+            target = path + (("?" + parsed.query) if parsed.query else "")
+            self.proxy_download(target)
+            return
+
+        if path == "/file" and method == "POST":
+            log.info("Загрузка файла с %s", client)
+            target = path + (("?" + parsed.query) if parsed.query else "")
+            self.proxy_upload(target)
             return
 
         if path == "/apps" and method == "GET":

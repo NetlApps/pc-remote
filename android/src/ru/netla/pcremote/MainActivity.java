@@ -3,15 +3,22 @@ package ru.netla.pcremote;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.PendingIntent;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.os.ParcelFileDescriptor;
 import android.os.Vibrator;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.View;
@@ -19,6 +26,7 @@ import android.view.Window;
 import android.view.WindowInsetsController;
 import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
+import android.webkit.MimeTypeMap;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -31,6 +39,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -57,8 +66,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
   private static final String TAG = "PcRemoteWeb";
@@ -72,8 +83,13 @@ public class MainActivity extends Activity {
       "https://github.com/NetlApps/pc-remote/releases/latest/download/PcRemote.apk";
   private static final String UPDATE_ACTION = "ru.netla.pcremote.INSTALL_RESULT";
 
+  private static final int REQUEST_PICK_FILE = 4101;
+  private static final long MAX_TRANSFER_BYTES = 32L * 1024L * 1024L * 1024L;
   private WebView webView;
   private final ExecutorService executor = Executors.newFixedThreadPool(4);
+  private final ConcurrentHashMap<String, AtomicBoolean> transferCancellations =
+      new ConcurrentHashMap<>();
+  private String pendingPickCallbackId;
 
   @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
   @Override
@@ -267,6 +283,39 @@ public class MainActivity extends Activity {
       webView = null;
     }
     super.onDestroy();
+  }
+
+  @Override
+  protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+    super.onActivityResult(requestCode, resultCode, data);
+    if (requestCode != REQUEST_PICK_FILE) return;
+    String callbackId = pendingPickCallbackId;
+    pendingPickCallbackId = null;
+    if (callbackId == null) return;
+    if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+      sendCallback("__nativeFilePick", callbackId, false, "Файл не выбран");
+      return;
+    }
+    Uri uri = data.getData();
+    executor.execute(
+        () -> {
+          boolean ok = false;
+          String payload;
+          try {
+            long size = querySize(uri);
+            JSONObject result = new JSONObject();
+            result.put("ok", true);
+            result.put("uri", uri.toString());
+            result.put("name", queryDisplayName(uri));
+            result.put("size", size);
+            payload = result.toString();
+            ok = true;
+          } catch (Exception error) {
+            Log.e(TAG, "Не удалось прочитать выбранный файл", error);
+            payload = "Не удалось открыть файл: " + error.getMessage();
+          }
+          sendCallback("__nativeFilePick", callbackId, ok, payload);
+        });
   }
 
   private void sendCallback(String function, String callbackId, boolean ok, String payload) {
@@ -509,6 +558,310 @@ public class MainActivity extends Activity {
         || lower.startsWith("clat");
   }
 
+  private String queryDisplayName(Uri uri) {
+    try (Cursor cursor =
+        getContentResolver()
+            .query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+      if (cursor != null && cursor.moveToFirst()) {
+        int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+        if (index >= 0 && !cursor.isNull(index)) {
+          String name = cursor.getString(index);
+          if (name != null && !name.trim().isEmpty()) return name;
+        }
+      }
+    } catch (Exception ignored) {
+      // Некоторые провайдеры не отдают имя — используем последний сегмент URI.
+    }
+    String last = uri.getLastPathSegment();
+    return last == null || last.trim().isEmpty() ? "file" : last;
+  }
+
+  private long querySize(Uri uri) {
+    try (Cursor cursor =
+        getContentResolver().query(uri, new String[] {OpenableColumns.SIZE}, null, null, null)) {
+      if (cursor != null && cursor.moveToFirst()) {
+        int index = cursor.getColumnIndex(OpenableColumns.SIZE);
+        if (index >= 0 && !cursor.isNull(index)) {
+          long size = cursor.getLong(index);
+          if (size >= 0) return size;
+        }
+      }
+    } catch (Exception ignored) {
+      // Размер попробуем узнать через файловый дескриптор.
+    }
+    try (ParcelFileDescriptor descriptor =
+        getContentResolver().openFileDescriptor(uri, "r")) {
+      if (descriptor != null) {
+        long size = descriptor.getStatSize();
+        if (size >= 0) return size;
+      }
+    } catch (Exception ignored) {
+      // Размер неизвестен — скопируем во временный файл.
+    }
+    return -1;
+  }
+
+  private String sanitizeFileName(String value) {
+    String name = value == null ? "" : value.trim().replace('\\', '/');
+    int slash = name.lastIndexOf('/');
+    if (slash >= 0) name = name.substring(slash + 1);
+    name = name.replaceAll("[\\x00-\\x1f<>:\"/\\\\|?*]", "_").trim();
+    while (name.endsWith(".") || name.endsWith(" ")) {
+      name = name.substring(0, name.length() - 1);
+    }
+    if (name.isEmpty()) name = "file";
+    if (name.length() > 180) {
+      int dot = name.lastIndexOf('.');
+      String extension = dot > 0 && name.length() - dot <= 20 ? name.substring(dot) : "";
+      name = name.substring(0, Math.max(1, 180 - extension.length())) + extension;
+    }
+    return name;
+  }
+
+  private String guessMime(String name) {
+    int dot = name == null ? -1 : name.lastIndexOf('.');
+    if (dot >= 0) {
+      String extension = name.substring(dot + 1).toLowerCase(Locale.US);
+      String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+      if (mime != null && !mime.isEmpty()) return mime;
+    }
+    return "application/octet-stream";
+  }
+
+  private File uniqueDownloadFile(File folder, String name) {
+    File candidate = new File(folder, name);
+    if (!candidate.exists()) return candidate;
+    String base = name;
+    String extension = "";
+    int dot = name.lastIndexOf('.');
+    if (dot > 0) {
+      base = name.substring(0, dot);
+      extension = name.substring(dot);
+    }
+    for (int index = 1; index < 10000; index++) {
+      candidate = new File(folder, base + " (" + index + ")" + extension);
+      if (!candidate.exists()) return candidate;
+    }
+    return new File(folder, System.currentTimeMillis() + "-" + name);
+  }
+
+  private void sendProgress(String function, String callbackId, long sent, long total) {
+    String script =
+        "window."
+            + function
+            + "("
+            + JSONObject.quote(callbackId)
+            + ","
+            + sent
+            + ","
+            + total
+            + ");";
+    runOnUiThread(
+        () -> {
+          if (webView != null) webView.evaluateJavascript(script, null);
+        });
+  }
+
+  private JSONObject downloadPcFileInternal(
+      String urlText, String token, String fileName, String callbackId) throws Exception {
+    String name = sanitizeFileName(fileName);
+    String mime = guessMime(name);
+    HttpURLConnection connection = null;
+    Uri itemUri = null;
+    boolean success = false;
+    AtomicBoolean cancelled = new AtomicBoolean(false);
+    transferCancellations.put(callbackId, cancelled);
+    try {
+      URL url = new URL(urlText);
+      connection = (HttpURLConnection) url.openConnection();
+      connection.setConnectTimeout(15000);
+      connection.setReadTimeout(120000);
+      connection.setRequestProperty("Accept", "application/octet-stream");
+      connection.setRequestProperty("X-Auth-Token", token == null ? "" : token);
+      connection.setRequestProperty("User-Agent", "PcRemote-Android");
+      connection.setUseCaches(false);
+      int code = connection.getResponseCode();
+      if (code < 200 || code >= 300) {
+        String text =
+            readText(code >= 400 ? connection.getErrorStream() : connection.getInputStream());
+        String message = extractError(text);
+        if (code == 401) message = "Неверный токен доступа";
+        if (message == null) message = "ПК ответил " + code;
+        throw new IOException(message);
+      }
+      long total = connection.getContentLengthLong();
+      if (total > MAX_TRANSFER_BYTES) throw new IOException("Файл слишком большой");
+      ContentResolver resolver = getContentResolver();
+      OutputStream rawOutput;
+      String location;
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+        values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+        values.put(
+            MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/PC Remote");
+        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        if (itemUri == null) throw new IOException("Не удалось создать файл в «Загрузках»");
+        rawOutput = resolver.openOutputStream(itemUri);
+        if (rawOutput == null) throw new IOException("Не удалось открыть файл в «Загрузках»");
+        location = "Загрузки/PC Remote";
+      } else {
+        File external = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (external == null) throw new IOException("Не удалось открыть папку загрузок");
+        File folder = new File(external, "PC Remote");
+        if (!folder.exists() && !folder.mkdirs()) {
+          throw new IOException("Не удалось создать папку для скачивания");
+        }
+        File target = uniqueDownloadFile(folder, name);
+        rawOutput = new FileOutputStream(target);
+        name = target.getName();
+        location = target.getAbsolutePath();
+      }
+      long sent = 0;
+      long lastProgress = 0;
+      try (InputStream input = new BufferedInputStream(connection.getInputStream());
+          OutputStream output = new BufferedOutputStream(rawOutput)) {
+        byte[] buffer = new byte[65536];
+        int read;
+        while ((read = input.read(buffer)) != -1) {
+          if (cancelled.get()) throw new IOException("Отменено");
+          output.write(buffer, 0, read);
+          sent += read;
+          long now = System.currentTimeMillis();
+          if (now - lastProgress >= 250) {
+            sendProgress("__nativeFileProgress", callbackId, sent, total);
+            lastProgress = now;
+          }
+        }
+      }
+      if (total > 0 && sent != total) throw new IOException("Загрузка оборвалась");
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && itemUri != null) {
+        ContentValues done = new ContentValues();
+        done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+        resolver.update(itemUri, done, null, null);
+        String actualName = queryDisplayName(itemUri);
+        if (actualName != null && !actualName.trim().isEmpty()) name = actualName;
+      }
+      success = true;
+      JSONObject result = new JSONObject();
+      result.put("ok", true);
+      result.put("name", name);
+      result.put("size", sent);
+      result.put("location", location);
+      result.put("mime", mime);
+      result.put("uri", itemUri == null ? "" : itemUri.toString());
+      return result;
+    } finally {
+      transferCancellations.remove(callbackId);
+      if (connection != null) connection.disconnect();
+      if (!success && itemUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        try {
+          getContentResolver().delete(itemUri, null, null);
+        } catch (Exception ignored) {
+          // Временная запись могла не создаться.
+        }
+      }
+    }
+  }
+
+  private JSONObject uploadFileToPcInternal(
+      String uriText, String urlText, String token, String callbackId) throws Exception {
+    Uri uri = Uri.parse(uriText);
+    HttpURLConnection connection = null;
+    InputStream input = null;
+    File temp = null;
+    AtomicBoolean cancelled = new AtomicBoolean(false);
+    transferCancellations.put(callbackId, cancelled);
+    try {
+      long size = querySize(uri);
+      if (size <= 0) {
+        sendProgress("__nativeFileProgress", callbackId, 0, -1);
+        File folder = new File(getCacheDir(), "uploads");
+        if (!folder.exists() && !folder.mkdirs()) {
+          throw new IOException("Не удалось подготовить файл к отправке");
+        }
+        temp = new File(folder, "upload-" + System.nanoTime() + ".tmp");
+        try (InputStream source = getContentResolver().openInputStream(uri);
+            OutputStream output = new FileOutputStream(temp)) {
+          if (source == null) throw new IOException("Не удалось открыть выбранный файл");
+          byte[] buffer = new byte[65536];
+          int read;
+          while ((read = source.read(buffer)) != -1) {
+            if (cancelled.get()) throw new IOException("Отменено");
+            output.write(buffer, 0, read);
+          }
+        }
+        size = temp.length();
+        input = new FileInputStream(temp);
+      } else {
+        input = getContentResolver().openInputStream(uri);
+      }
+      if (input == null) throw new IOException("Не удалось открыть выбранный файл");
+      if (size > MAX_TRANSFER_BYTES) throw new IOException("Файл слишком большой");
+
+      URL url = new URL(urlText);
+      connection = (HttpURLConnection) url.openConnection();
+      connection.setConnectTimeout(15000);
+      connection.setReadTimeout(120000);
+      connection.setRequestMethod("POST");
+      connection.setDoOutput(true);
+      connection.setRequestProperty("X-Auth-Token", token == null ? "" : token);
+      connection.setRequestProperty("Content-Type", "application/octet-stream");
+      connection.setRequestProperty("Accept", "application/json");
+      connection.setRequestProperty("User-Agent", "PcRemote-Android");
+      connection.setUseCaches(false);
+      connection.setFixedLengthStreamingMode(size);
+
+      long sent = 0;
+      long lastProgress = 0;
+      try (OutputStream output = new BufferedOutputStream(connection.getOutputStream())) {
+        byte[] buffer = new byte[65536];
+        int read;
+        while ((read = input.read(buffer)) != -1) {
+          if (cancelled.get()) throw new IOException("Отменено");
+          output.write(buffer, 0, read);
+          sent += read;
+          long now = System.currentTimeMillis();
+          if (now - lastProgress >= 250) {
+            sendProgress("__nativeFileProgress", callbackId, sent, size);
+            lastProgress = now;
+          }
+        }
+      }
+      if (sent != size) throw new IOException("Файл изменился во время отправки");
+
+      int code = connection.getResponseCode();
+      String text =
+          readText(code >= 400 ? connection.getErrorStream() : connection.getInputStream());
+      if (code >= 200 && code < 300) {
+        JSONObject result;
+        try {
+          result = text == null || text.isEmpty() ? new JSONObject() : new JSONObject(text);
+        } catch (Exception error) {
+          result = new JSONObject();
+        }
+        result.put("ok", true);
+        return result;
+      }
+      String message = extractError(text);
+      if (code == 401) message = "Неверный токен доступа";
+      if (message == null) message = "ПК ответил " + code;
+      throw new IOException(message);
+    } finally {
+      transferCancellations.remove(callbackId);
+      if (input != null) {
+        try {
+          input.close();
+        } catch (Exception ignored) {
+          // Поток уже закрыт.
+        }
+      }
+      if (temp != null) temp.delete();
+      if (connection != null) connection.disconnect();
+    }
+  }
+
   private class PcBridge {
     @JavascriptInterface
     public String getVersion() {
@@ -579,6 +932,95 @@ public class MainActivity extends Activity {
             }
             sendCallback("__nativeDownload", callbackId, ok, message);
           });
+    }
+
+    @JavascriptInterface
+    public void pickFile(String callbackId) {
+      runOnUiThread(
+          () -> {
+            try {
+              pendingPickCallbackId = callbackId;
+              Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+              intent.addCategory(Intent.CATEGORY_OPENABLE);
+              intent.setType("*/*");
+              intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+              startActivityForResult(intent, REQUEST_PICK_FILE);
+            } catch (Exception error) {
+              pendingPickCallbackId = null;
+              sendCallback(
+                  "__nativeFilePick",
+                  callbackId,
+                  false,
+                  "Не удалось открыть выбор файла: " + error.getMessage());
+            }
+          });
+    }
+
+    @JavascriptInterface
+    public void downloadPcFile(String url, String token, String fileName, String callbackId) {
+      executor.execute(
+          () -> {
+            boolean ok = false;
+            String payload;
+            try {
+              JSONObject result = downloadPcFileInternal(url, token, fileName, callbackId);
+              payload = result.toString();
+              ok = true;
+            } catch (Exception error) {
+              Log.e(TAG, "Скачивание файла с ПК не удалось", error);
+              payload = errorPayload(error.getMessage());
+            }
+            sendCallback("__nativeFileDownload", callbackId, ok, payload);
+          });
+    }
+
+    @JavascriptInterface
+    public void uploadFileToPc(
+        String uri, String url, String token, String callbackId) {
+      executor.execute(
+          () -> {
+            boolean ok = false;
+            String payload;
+            try {
+              JSONObject result = uploadFileToPcInternal(uri, url, token, callbackId);
+              payload = result.toString();
+              ok = true;
+            } catch (Exception error) {
+              Log.e(TAG, "Отправка файла на ПК не удалась", error);
+              payload = errorPayload(error.getMessage());
+            }
+            sendCallback("__nativeFileUpload", callbackId, ok, payload);
+          });
+    }
+
+    @JavascriptInterface
+    public void cancelFileTransfer(String callbackId) {
+      AtomicBoolean cancelled = transferCancellations.get(callbackId);
+      if (cancelled != null) cancelled.set(true);
+    }
+
+    @JavascriptInterface
+    public void openDownloadedFile(String uriText, String mime) {
+      try {
+        Intent intent = new Intent(Intent.ACTION_VIEW);
+        intent.setDataAndType(
+            Uri.parse(uriText), mime == null || mime.isEmpty() ? "*/*" : mime);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        startActivity(intent);
+      } catch (Exception error) {
+        showToastOnUi("Не удалось открыть файл: " + error.getMessage());
+      }
+    }
+
+    private String errorPayload(String message) {
+      JSONObject result = new JSONObject();
+      try {
+        result.put("ok", false);
+        result.put("error", message == null || message.isEmpty() ? "Неизвестная ошибка" : message);
+      } catch (Exception ignored) {
+        return "Неизвестная ошибка";
+      }
+      return result.toString();
     }
 
     @JavascriptInterface

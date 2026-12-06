@@ -5,7 +5,7 @@
   const HOTKEYS_KEY = 'pcremote.hotkeys.v1';
   const UPDATE_KEY = 'pcremote.update.v1';
   const SHUTDOWN_KEY = 'pcremote.shutdown.v1';
-  const DEFAULTS = { ip: '', mac: '', port: 8765, token: '', name: '' };
+  const DEFAULTS = { ip: '', mac: '', port: 8765, token: '', name: '', lastIp: '' };
   const hasNativeBridge = Boolean(window.PcBridge);
 
   const DEFAULT_HOTKEYS = [
@@ -58,6 +58,26 @@
           250
         );
       },
+      pickFile: (callbackId) => {
+        setTimeout(
+          () => window.__nativeFilePick(callbackId, false, 'Выбор файла работает только в приложении'),
+          250
+        );
+      },
+      downloadPcFile: (url, token, name, callbackId) => {
+        setTimeout(
+          () => window.__nativeFileDownload(callbackId, false, 'Скачивание работает только в приложении'),
+          250
+        );
+      },
+      uploadFileToPc: (uri, url, token, callbackId) => {
+        setTimeout(
+          () => window.__nativeFileUpload(callbackId, false, 'Отправка работает только в приложении'),
+          250
+        );
+      },
+      cancelFileTransfer: () => {},
+      openDownloadedFile: () => {},
       vibrate: () => {},
       toast: () => {},
     };
@@ -105,8 +125,10 @@
     checking: false,
     busy: false,
     info: null,
+    activeIp: '',
     lastError: '',
     net: { ip: '', broadcast: '' },
+    lastHostname: '',
     bootWatch: null,
     bootStartedAt: 0,
     pendingAction: null,
@@ -140,6 +162,21 @@
     hotkeysOpen: false,
     hotkeys: loadHotkeys(),
     editingHotkey: '',
+    files: {
+      open: false,
+      loading: false,
+      requestId: 0,
+      path: '',
+      parent: '',
+      roots: [],
+      entries: [],
+      truncated: false,
+      showHidden: false,
+      error: '',
+      selected: null,
+      transfer: null,
+      result: null,
+    },
     bt: {
       loading: false,
       checked: false,
@@ -185,6 +222,7 @@
         port: Number(parsed.port) || 8765,
         token: String(parsed.token || '').trim(),
         name: String(parsed.name || '').trim(),
+        lastIp: String(parsed.lastIp || '').trim(),
       };
     } catch (error) {
       return { ...DEFAULTS };
@@ -295,6 +333,15 @@
     });
   }
 
+  function isValidHost(value) {
+    const text = String(value || '').trim();
+    if (!text || text.length > 253) return false;
+    if (isValidIp(text)) return true;
+    return /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)(?:\.(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?))*$/.test(
+      text
+    );
+  }
+
   function uid() {
     return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   }
@@ -387,6 +434,11 @@
   // ------------------------------------------------------------------
   // Сетевой мост Java ↔ JavaScript
   // ------------------------------------------------------------------
+
+  function activeConfig() {
+    if (!state.activeIp) return state.settings;
+    return { ...state.settings, ip: state.activeIp };
+  }
 
   function apiRequest(config, path, method = 'GET', body = null, timeoutMs = 8000) {
     return new Promise((resolve, reject) => {
@@ -572,11 +624,25 @@
     return Boolean(state.online && state.info && state.info.session && state.info.session.ok);
   }
 
+  function statusCandidates() {
+    const list = [];
+    const seen = new Set();
+    [state.settings.ip, state.activeIp, state.settings.lastIp].forEach((value) => {
+      const address = String(value || '').trim();
+      const key = address.toLowerCase();
+      if (!address || seen.has(key)) return;
+      seen.add(key);
+      list.push(address);
+    });
+    return list;
+  }
+
   async function refreshStatus(options = {}) {
     if (state.checking) return;
     if (!state.settings.ip || !state.settings.token) {
       state.online = false;
       state.info = null;
+      state.activeIp = '';
       render();
       return;
     }
@@ -584,11 +650,36 @@
     state.checking = true;
     if (!options.silent) render();
 
+    const candidates = statusCandidates();
+    let data = null;
+    let usedIp = '';
+    let failure = null;
     try {
-      const data = await apiRequest(state.settings, '/status');
+      for (const candidateIp of candidates) {
+        try {
+          data = await apiRequest(
+            { ...state.settings, ip: candidateIp },
+            '/status',
+            'GET',
+            null,
+            candidates.length > 1 ? 6000 : 8000
+          );
+          usedIp = candidateIp;
+          break;
+        } catch (error) {
+          failure = error;
+        }
+      }
+      if (!data) throw failure || new Error('Нет связи');
+
       state.online = true;
       state.info = data;
+      state.activeIp = String(data.ip || usedIp || '').trim();
       state.lastError = '';
+      const lastIp = String(data.ip || '').trim();
+      if (lastIp && lastIp !== state.settings.lastIp) {
+        saveSettings({ ...state.settings, lastIp });
+      }
       if (state.bootWatch) {
         stopBootWatch();
         showToast('ПК включился и на связи');
@@ -603,6 +694,7 @@
     } catch (error) {
       state.online = false;
       state.info = null;
+      state.activeIp = '';
       state.lastError = error.message || 'Нет связи';
       if (state.bootWatch && Date.now() - state.bootStartedAt > 120000) {
         stopBootWatch();
@@ -691,6 +783,7 @@
     document.querySelectorAll('[data-session]').forEach((button) => {
       button.disabled = !ready;
     });
+    if (els.filesBtn) els.filesBtn.disabled = !filesSupported();
 
     if (state.online && !ready) {
       els.sessionHint.hidden = false;
@@ -731,6 +824,8 @@
 
   function formatBytes(bytes) {
     const value = Number(bytes) || 0;
+    if (value >= 1024 * 1024 * 1024 * 1024) return (value / (1024 * 1024 * 1024 * 1024)).toFixed(2) + ' ТБ';
+    if (value >= 1024 * 1024 * 1024) return (value / (1024 * 1024 * 1024)).toFixed(2) + ' ГБ';
     if (value >= 1024 * 1024) return (value / (1024 * 1024)).toFixed(1) + ' МБ';
     if (value >= 1024) return Math.round(value / 1024) + ' КБ';
     return value + ' Б';
@@ -872,7 +967,7 @@
       const scheduled = action === 'shutdown' && delaySeconds > 0;
       const endpoint = scheduled ? '/shutdown_timer' : '/' + action;
       const body = scheduled ? { seconds: delaySeconds } : null;
-      const result = await apiRequest(state.settings, endpoint, 'POST', body);
+      const result = await apiRequest(activeConfig(), endpoint, 'POST', body);
       vibrate(30);
       showToast(result.message || 'Команда выполнена');
       if (scheduled) {
@@ -913,7 +1008,7 @@
     }
     try {
       const result = await apiRequest(
-        state.settings,
+        activeConfig(),
         path,
         'POST',
         body || {},
@@ -1265,7 +1360,7 @@
     els.shotMeta.textContent = 'Делаю снимок…';
     renderShotButtons();
     try {
-      const data = await apiRequest(state.settings, '/screenshot', 'GET', null, 30000);
+      const data = await apiRequest(activeConfig(), '/screenshot', 'GET', null, 30000);
       if (!data || !data.image) throw new Error('Снимок не получен');
       state.shotData = data;
       els.shotMeta.textContent =
@@ -1298,7 +1393,7 @@
     if (state.monitor.checking && !options.force) return null;
     state.monitor.checking = true;
     try {
-      const data = await apiRequest(state.settings, '/monitor_state');
+      const data = await apiRequest(activeConfig(), '/monitor_state');
       state.monitor.known = true;
       state.monitor.on = Boolean(data.monitor_on);
       state.monitor.explicitOff = Boolean(data.explicit_off);
@@ -1409,7 +1504,7 @@
       encodeURIComponent(query) +
       (force ? '&refresh=1' : '');
     try {
-      const data = await apiRequest(state.settings, '/apps' + suffix, 'GET', null, 25000);
+      const data = await apiRequest(activeConfig(), '/apps' + suffix, 'GET', null, 25000);
       if (requestId !== state.appsRequest) return;
       state.apps = Array.isArray(data.apps) ? data.apps : [];
       state.appsLoadedAt = Date.now();
@@ -1591,6 +1686,504 @@
   }
 
   // ------------------------------------------------------------------
+  // Файлы
+  // ------------------------------------------------------------------
+
+  const filePending = new Map();
+  let fileSequence = 0;
+
+  function parseNativePayload(payload) {
+    if (payload && typeof payload === 'object') return payload;
+    const text = String(payload == null ? '' : payload);
+    if (!text) return {};
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch (error) {
+      // Ошибка приходит обычным текстом.
+    }
+    return { error: text };
+  }
+
+  function nativeError(payload) {
+    const data = parseNativePayload(payload);
+    return new Error(data.error || data.message || String(payload || 'Неизвестная ошибка'));
+  }
+
+  function pickPhoneFile() {
+    return new Promise((resolve, reject) => {
+      const id = 'pick' + ++fileSequence;
+      filePending.set(id, { kind: 'pick', resolve, reject });
+      try {
+        Bridge.pickFile(id);
+      } catch (error) {
+        filePending.delete(id);
+        reject(new Error('Не удалось открыть выбор файла'));
+      }
+    });
+  }
+
+  function downloadFileFromPc(url, name, id, onProgress) {
+    return new Promise((resolve, reject) => {
+      filePending.set(id, { kind: 'download', resolve, reject, onProgress });
+      try {
+        Bridge.downloadPcFile(url, activeConfig().token, name, id);
+      } catch (error) {
+        filePending.delete(id);
+        reject(new Error('Не удалось начать скачивание'));
+      }
+    });
+  }
+
+  function uploadFileToPc(uri, url, id, onProgress) {
+    return new Promise((resolve, reject) => {
+      filePending.set(id, { kind: 'upload', resolve, reject, onProgress });
+      try {
+        Bridge.uploadFileToPc(uri, url, activeConfig().token, id);
+      } catch (error) {
+        filePending.delete(id);
+        reject(new Error('Не удалось начать отправку'));
+      }
+    });
+  }
+
+  window.__nativeFilePick = (id, ok, payload) => {
+    const request = filePending.get(id);
+    if (!request) return;
+    filePending.delete(id);
+    if (!ok) {
+      request.reject(nativeError(payload));
+      return;
+    }
+    request.resolve(parseNativePayload(payload));
+  };
+
+  function finishFileTransfer(id, ok, payload) {
+    const request = filePending.get(id);
+    if (!request) return;
+    filePending.delete(id);
+    if (!ok) {
+      request.reject(nativeError(payload));
+      return;
+    }
+    request.resolve(parseNativePayload(payload));
+  }
+
+  window.__nativeFileDownload = (id, ok, payload) => finishFileTransfer(id, ok, payload);
+  window.__nativeFileUpload = (id, ok, payload) => finishFileTransfer(id, ok, payload);
+
+  window.__nativeFileProgress = (id, sent, total) => {
+    const request = filePending.get(id);
+    if (!request || typeof request.onProgress !== 'function') return;
+    request.onProgress(Number(sent) || 0, Number(total) || 0);
+  };
+
+  function samePath(left, right) {
+    const normalize = (value) =>
+      String(value || '')
+        .replace(/[\\/]+/g, '\\')
+        .replace(/\\+$/, '')
+        .toLowerCase();
+    return normalize(left) === normalize(right);
+  }
+
+  function fileBaseName(path) {
+    const parts = String(path || '').split(/[\\/]/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : '';
+  }
+
+  function filesRootLabel() {
+    const root = state.files.roots.find((item) => samePath(item.path, state.files.path));
+    return root ? root.label : fileBaseName(state.files.path) || 'Файлы';
+  }
+
+  function formatFileDate(seconds) {
+    const value = Number(seconds) || 0;
+    if (!value) return '';
+    try {
+      return new Date(value * 1000).toLocaleDateString('ru-RU', {
+        day: '2-digit',
+        month: '2-digit',
+        year: '2-digit',
+      });
+    } catch (error) {
+      return '';
+    }
+  }
+
+  function filesSupported() {
+    if (!sessionReady() || !state.info) return false;
+    const session = state.info.session;
+    return (
+      versionAtLeast(state.info.agent_version, '1.1.6') &&
+      Boolean(session && session.ok && versionAtLeast(session.version, '1.1.6'))
+    );
+  }
+
+  function openFilesSheet() {
+    if (!filesSupported()) {
+      showToast('Обновите агент и помощник на ПК до 1.1.6', 'error', 4500);
+      return;
+    }
+    if (state.sheetOpen) showSheet(false);
+    if (state.appsOpen) closeAppsSheet();
+    if (state.hotkeysOpen) closeHotkeysSheet();
+    state.files.open = true;
+    els.filesBackdrop.hidden = false;
+    els.filesSheet.hidden = false;
+    requestAnimationFrame(() => {
+      els.filesBackdrop.classList.add('show');
+      els.filesSheet.classList.add('show');
+    });
+    renderFiles();
+    loadFiles(state.files.path || '');
+  }
+
+  function closeFilesSheet() {
+    state.files.open = false;
+    els.filesBackdrop.classList.remove('show');
+    els.filesSheet.classList.remove('show');
+    setTimeout(() => {
+      if (!state.files.open) {
+        els.filesBackdrop.hidden = true;
+        els.filesSheet.hidden = true;
+      }
+    }, 340);
+  }
+
+  async function loadFiles(targetPath, options = {}) {
+    if (!sessionReady()) {
+      state.files.entries = [];
+      state.files.roots = [];
+      state.files.error = 'ПК не в сети';
+      state.files.loading = false;
+      renderFiles();
+      return;
+    }
+    const requestId = ++state.files.requestId;
+    state.files.loading = true;
+    state.files.error = '';
+    if (!options.keepPath) state.files.path = targetPath || state.files.path || '';
+    renderFiles();
+    try {
+      const suffix = '?path=' + encodeURIComponent(targetPath || '');
+      const data = await apiRequest(activeConfig(), '/files' + suffix, 'GET', null, 20000);
+      if (requestId !== state.files.requestId) return;
+      state.files.path = data.path || targetPath || '';
+      state.files.parent = data.parent || '';
+      if (Array.isArray(data.roots)) state.files.roots = data.roots;
+      state.files.entries = Array.isArray(data.entries) ? data.entries : [];
+      state.files.truncated = Boolean(data.truncated);
+    } catch (error) {
+      if (requestId !== state.files.requestId) return;
+      state.files.entries = [];
+      state.files.parent = '';
+      state.files.error = error.message || 'Не удалось открыть папку';
+    } finally {
+      if (requestId === state.files.requestId) {
+        state.files.loading = false;
+        renderFiles();
+      }
+    }
+  }
+
+  function visibleFileEntries() {
+    if (state.files.showHidden) return state.files.entries;
+    return state.files.entries.filter((entry) => !entry.hidden);
+  }
+
+  function renderFiles() {
+    if (!els.filesList) return;
+    const files = state.files;
+    els.filesSubtitle.textContent = filesRootLabel();
+
+    els.filesRoots.innerHTML = files.roots
+      .map(
+        (root) =>
+          '<button class="files-root' +
+          (samePath(root.path, files.path) ? ' active' : '') +
+          '" type="button" data-files-root="' +
+          escapeHtml(root.path) +
+          '">' +
+          escapeHtml(root.label) +
+          '</button>'
+      )
+      .join('');
+
+    els.filesPath.textContent =
+      files.path + (files.truncated ? ' · показаны первые 1200 объектов' : '');
+    els.filesUp.disabled = !files.parent || files.loading;
+    els.filesRefresh.disabled = files.loading;
+    els.filesUpload.disabled = files.loading || Boolean(files.transfer);
+    els.filesShowHidden.checked = files.showHidden;
+
+    if (files.loading && !files.entries.length) {
+      els.filesList.innerHTML = '<div class="apps-placeholder">Читаю папку…</div>';
+    } else if (files.error) {
+      els.filesList.innerHTML =
+        '<div class="apps-placeholder error">' + escapeHtml(files.error) + '</div>';
+    } else {
+      const entries = visibleFileEntries();
+      if (!entries.length) {
+        els.filesList.innerHTML =
+          '<div class="apps-placeholder">' +
+          (files.entries.length ? 'Все файлы скрыты' : 'Папка пуста') +
+          '</div>';
+      } else {
+        els.filesList.innerHTML = entries
+          .map((entry) => {
+            const isDir = Boolean(entry.is_dir);
+            const icon = isDir
+              ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h4l2 2h6a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 18 19H6a2.5 2.5 0 0 1-2.5-2.5z"></path></svg>'
+              : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"></path><path d="M14 3v5h5"></path></svg>';
+            const meta = isDir
+              ? 'Папка'
+              : [formatBytes(entry.size), formatFileDate(entry.mtime)].filter(Boolean).join(' · ');
+            return (
+              '<button class="app-item file-item" type="button" data-file-path="' +
+              escapeHtml(entry.path) +
+              '" data-file-dir="' +
+              (isDir ? '1' : '0') +
+              '">' +
+              '<span class="app-icon ' +
+              (isDir ? 'folder' : 'file') +
+              '">' +
+              icon +
+              '</span>' +
+              '<span class="app-text"><span class="app-name">' +
+              escapeHtml(entry.name) +
+              '</span><span class="app-kind">' +
+              escapeHtml(meta) +
+              '</span></span>' +
+              '<span class="app-open">' +
+              (isDir ? '›' : '↓') +
+              '</span>' +
+              '</button>'
+            );
+          })
+          .join('');
+      }
+    }
+
+    const selected = files.selected;
+    els.filesUploadBox.hidden = !selected || Boolean(files.transfer);
+    if (selected) {
+      els.filesUploadName.textContent = selected.name;
+      els.filesUploadMeta.textContent =
+        (selected.size > 0 ? formatBytes(selected.size) + ' · ' : '') +
+        'будет сохранён в ' + (filesRootLabel() || 'текущую папку');
+    }
+    els.filesUploadSend.disabled = Boolean(files.transfer);
+    els.filesUploadCancel.disabled = Boolean(files.transfer);
+
+    const result = files.result;
+    els.filesResult.hidden = !result;
+    if (result) {
+      els.filesResult.classList.toggle('error', result.kind === 'error');
+      els.filesResultText.textContent = result.text;
+      els.filesResultOpen.hidden = !result.uri;
+    }
+
+    renderFilesProgress();
+  }
+
+  function renderFilesProgress() {
+    if (!els.filesProgress) return;
+    const transfer = state.files.transfer;
+    if (!transfer) {
+      els.filesProgress.hidden = true;
+      return;
+    }
+    els.filesProgress.hidden = false;
+    const action = transfer.kind === 'upload' ? 'Отправляю' : 'Скачиваю';
+    const parts = [action + ': ' + transfer.name];
+    if (transfer.total > 0) {
+      const percent = Math.max(0, Math.min(100, Math.round((transfer.sent / transfer.total) * 100)));
+      parts.push(percent + '%');
+      parts.push(formatBytes(transfer.sent) + ' из ' + formatBytes(transfer.total));
+    } else if (transfer.sent > 0) {
+      parts.push(formatBytes(transfer.sent));
+    }
+    els.filesProgressText.textContent = parts.join(' · ');
+    const track = els.filesProgressBar.parentElement;
+    if (transfer.total > 0) {
+      track.classList.remove('indeterminate');
+      els.filesProgressBar.style.width =
+        Math.max(0, Math.min(100, (transfer.sent / transfer.total) * 100)) + '%';
+    } else {
+      track.classList.add('indeterminate');
+      els.filesProgressBar.style.width = '';
+    }
+  }
+
+  async function choosePhoneFile() {
+    if (state.files.transfer) {
+      showToast('Дождитесь окончания текущей передачи', 'error');
+      return;
+    }
+    if (!hasNativeBridge) {
+      showToast('Выбор файла работает только в приложении', 'error');
+      return;
+    }
+    try {
+      const picked = await pickPhoneFile();
+      state.files.selected = {
+        uri: String(picked.uri || ''),
+        name: String(picked.name || 'файл'),
+        size: Math.max(0, Number(picked.size) || 0),
+      };
+      state.files.result = null;
+      renderFiles();
+      vibrate(16);
+    } catch (error) {
+      if (/не выбран/i.test(error.message || '')) return;
+      showToast(error.message || 'Не удалось выбрать файл', 'error', 4500);
+    }
+  }
+
+  async function sendSelectedFile() {
+    const selected = state.files.selected;
+    if (!selected || !selected.uri) return;
+    if (state.files.transfer) {
+      showToast('Дождитесь окончания текущей передачи', 'error');
+      return;
+    }
+    if (!state.files.path) {
+      showToast('Сначала откройте папку на ПК', 'error');
+      return;
+    }
+    const config = activeConfig();
+    const id = 'upload' + ++fileSequence;
+    const url =
+      'http://' +
+      config.ip +
+      ':' +
+      (config.port || 8765) +
+      '/file?path=' +
+      encodeURIComponent(state.files.path) +
+      '&name=' +
+      encodeURIComponent(selected.name);
+    state.files.transfer = {
+      id,
+      kind: 'upload',
+      name: selected.name,
+      sent: 0,
+      total: selected.size,
+    };
+    state.files.result = null;
+    renderFiles();
+    try {
+      const result = await uploadFileToPc(selected.uri, url, id, updateFileProgress);
+      state.files.transfer = null;
+      state.files.selected = null;
+      state.files.result = {
+        kind: 'ok',
+        text:
+          'Отправлено: ' +
+          (result.name || selected.name) +
+          (result.folder
+            ? ' → ' +
+              (samePath(result.folder, state.files.path)
+                ? filesRootLabel()
+                : fileBaseName(result.folder))
+            : ''),
+        uri: '',
+      };
+      vibrate(26);
+      showToast('Файл отправлен на ПК');
+      loadFiles(state.files.path, { keepPath: true });
+    } catch (error) {
+      state.files.transfer = null;
+      const cancelled = /отменено/i.test(error.message || '');
+      state.files.result = {
+        kind: 'error',
+        text: cancelled ? 'Отправка отменена' : error.message || 'Не удалось отправить файл',
+        uri: '',
+      };
+      if (!cancelled) showToast(error.message || 'Не удалось отправить файл', 'error', 4500);
+    } finally {
+      renderFiles();
+    }
+  }
+
+  async function downloadFile(entry) {
+    if (state.files.transfer) {
+      showToast('Дождитесь окончания текущей передачи', 'error');
+      return;
+    }
+    if (!entry || !entry.path) return;
+    const config = activeConfig();
+    const id = 'download' + ++fileSequence;
+    const name = entry.name || fileBaseName(entry.path) || 'файл';
+    const url =
+      'http://' + config.ip + ':' + (config.port || 8765) + '/file?path=' + encodeURIComponent(entry.path);
+    state.files.transfer = {
+      id,
+      kind: 'download',
+      name,
+      sent: 0,
+      total: Math.max(0, Number(entry.size) || 0),
+    };
+    state.files.result = null;
+    renderFiles();
+    try {
+      const result = await downloadFileFromPc(url, name, id, updateFileProgress);
+      state.files.transfer = null;
+      state.files.result = {
+        kind: 'ok',
+        text:
+          'Сохранено: ' +
+          (result.name || name) +
+          (result.location ? ' · ' + result.location : ''),
+        uri: result.uri || '',
+        mime: result.mime || 'application/octet-stream',
+      };
+      vibrate(26);
+      showToast('Файл скачан на телефон');
+    } catch (error) {
+      state.files.transfer = null;
+      const cancelled = /отменено/i.test(error.message || '');
+      state.files.result = {
+        kind: 'error',
+        text: cancelled ? 'Скачивание отменено' : error.message || 'Не удалось скачать файл',
+        uri: '',
+      };
+      if (!cancelled) showToast(error.message || 'Не удалось скачать файл', 'error', 4500);
+    } finally {
+      renderFiles();
+    }
+  }
+
+  function updateFileProgress(sent, total) {
+    const transfer = state.files.transfer;
+    if (!transfer) return;
+    transfer.sent = Math.max(0, Number(sent) || 0);
+    transfer.total = Number(total) || 0;
+    renderFilesProgress();
+  }
+
+  function cancelFileTransfer() {
+    const transfer = state.files.transfer;
+    if (!transfer) return;
+    els.filesProgressText.textContent = 'Отменяю…';
+    try {
+      Bridge.cancelFileTransfer(transfer.id);
+    } catch (error) {
+      // Отмена не критична.
+    }
+  }
+
+  function openDownloadedFile() {
+    const result = state.files.result;
+    if (!result || !result.uri) return;
+    try {
+      Bridge.openDownloadedFile(result.uri, result.mime || '');
+    } catch (error) {
+      showToast('Не удалось открыть файл', 'error');
+    }
+  }
+
+  // ------------------------------------------------------------------
   // WARP AutoContinue
   // ------------------------------------------------------------------
 
@@ -1624,7 +2217,7 @@
     state.warp.loading = true;
     renderWarp();
     try {
-      const data = await apiRequest(state.settings, '/warp', 'GET', null, 8000);
+      const data = await apiRequest(activeConfig(), '/warp', 'GET', null, 8000);
       state.warp.known = true;
       state.warp.running = Boolean(data.running);
       state.warp.available = Boolean(data.available || data.running);
@@ -1653,7 +2246,7 @@
     state.warp.error = '';
     renderWarp();
     try {
-      const data = await apiRequest(state.settings, '/warp', 'POST', { action }, 22000);
+      const data = await apiRequest(activeConfig(), '/warp', 'POST', { action }, 22000);
       state.warp.known = true;
       state.warp.running = Boolean(data.running);
       state.warp.available = Boolean(data.available || data.running);
@@ -1738,7 +2331,7 @@
     renderBt();
     try {
       const data = await apiRequest(
-        state.settings,
+        activeConfig(),
         '/bt',
         'POST',
         { action },
@@ -1779,7 +2372,7 @@
     renderBt();
     try {
       const data = await apiRequest(
-        state.settings,
+        activeConfig(),
         '/bt',
         'POST',
         { action },
@@ -2054,8 +2647,8 @@
     const port = Number(els.portInput.value.trim());
     const token = els.tokenInput.value.trim();
 
-    if (!isValidIp(ip)) {
-      showToast('Проверьте IP-адрес', 'error');
+    if (!isValidHost(ip)) {
+      showToast('Проверьте адрес ПК', 'error');
       els.ipInput.focus();
       return;
     }
@@ -2075,7 +2668,9 @@
       return;
     }
 
-    saveSettings({ ip, mac, port, token, name: state.settings.name || '' });
+    const lastIp = isValidIp(ip) ? ip : state.settings.lastIp || '';
+    state.activeIp = '';
+    saveSettings({ ip, mac, port, token, name: state.settings.name || '', lastIp });
     stopBootWatch();
     state.lastError = '';
     showSheet(false);
@@ -2089,16 +2684,27 @@
       port: Number(els.portInput.value.trim()) || 8765,
       token: els.tokenInput.value.trim(),
     };
-    if (!isValidIp(candidate.ip) || !candidate.token) {
-      showToast('Введите IP и токен', 'error');
+    if (!isValidHost(candidate.ip) || !candidate.token) {
+      showToast('Введите адрес ПК и токен', 'error');
       return;
     }
 
     els.testBtn.disabled = true;
     els.testBtn.textContent = 'Проверяю…';
     try {
-      const data = await apiRequest(candidate, '/status');
-      showToast('Связь есть: ' + (data.hostname || candidate.ip));
+      let data;
+      let usedIp = candidate.ip;
+      try {
+        data = await apiRequest(candidate, '/status');
+      } catch (error) {
+        if (state.settings.lastIp && state.settings.lastIp !== candidate.ip) {
+          data = await apiRequest({ ...candidate, ip: state.settings.lastIp }, '/status');
+          usedIp = state.settings.lastIp;
+        } else {
+          throw error;
+        }
+      }
+      showToast('Связь есть: ' + (data.hostname || usedIp));
       if (!els.macInput.value.trim() && data.mac) {
         els.macInput.value = normalizeMac(data.mac) || data.mac;
       }
@@ -2256,6 +2862,30 @@
       'monitorIconOff',
       'appsBtn',
       'hotkeysBtn',
+      'filesBtn',
+      'filesBackdrop',
+      'filesSheet',
+      'closeFiles',
+      'filesSubtitle',
+      'filesRoots',
+      'filesPath',
+      'filesList',
+      'filesUp',
+      'filesRefresh',
+      'filesUpload',
+      'filesShowHidden',
+      'filesUploadBox',
+      'filesUploadName',
+      'filesUploadMeta',
+      'filesUploadSend',
+      'filesUploadCancel',
+      'filesProgress',
+      'filesProgressText',
+      'filesProgressBar',
+      'filesProgressCancel',
+      'filesResult',
+      'filesResultText',
+      'filesResultOpen',
       'muteBtn',
       'warpPanel',
       'warpState',
@@ -2454,6 +3084,41 @@
       }
     });
 
+    els.filesBtn.addEventListener('click', openFilesSheet);
+    els.closeFiles.addEventListener('click', closeFilesSheet);
+    els.filesBackdrop.addEventListener('click', closeFilesSheet);
+    els.filesUp.addEventListener('click', () => {
+      if (state.files.parent) loadFiles(state.files.parent);
+    });
+    els.filesRefresh.addEventListener('click', () => loadFiles(state.files.path, { keepPath: true }));
+    els.filesUpload.addEventListener('click', choosePhoneFile);
+    els.filesUploadSend.addEventListener('click', sendSelectedFile);
+    els.filesUploadCancel.addEventListener('click', () => {
+      state.files.selected = null;
+      renderFiles();
+    });
+    els.filesProgressCancel.addEventListener('click', cancelFileTransfer);
+    els.filesResultOpen.addEventListener('click', openDownloadedFile);
+    els.filesShowHidden.addEventListener('change', () => {
+      state.files.showHidden = Boolean(els.filesShowHidden.checked);
+      renderFiles();
+    });
+    els.filesRoots.addEventListener('click', (event) => {
+      const item = event.target.closest('[data-files-root]');
+      if (item) loadFiles(item.dataset.filesRoot);
+    });
+    els.filesList.addEventListener('click', (event) => {
+      const item = event.target.closest('[data-file-path]');
+      if (!item) return;
+      const path = item.dataset.filePath;
+      if (item.dataset.fileDir === '1') {
+        loadFiles(path);
+        return;
+      }
+      const entry = state.files.entries.find((file) => file.path === path);
+      downloadFile(entry || { path, name: fileBaseName(path), size: 0 });
+    });
+
     els.btRefresh.addEventListener('click', () => refreshBt(true));
     els.btOpen.addEventListener('click', () => btAction('open'));
     els.btClose.addEventListener('click', () => btAction('close'));
@@ -2509,6 +3174,10 @@
       hideConfirm();
       return true;
     }
+    if (state.files.open) {
+      closeFilesSheet();
+      return true;
+    }
     if (state.appsOpen) {
       closeAppsSheet();
       return true;
@@ -2531,7 +3200,7 @@
     renderShutdownTimer();
 
     try {
-      state.currentVersion = Bridge.getVersion() || '1.1.5';
+      state.currentVersion = Bridge.getVersion() || '1.1.6';
       state.currentVersionCode = Number(Bridge.getVersionCode() || 0) || 0;
       els.appVersion.textContent = state.currentVersion;
     } catch (error) {

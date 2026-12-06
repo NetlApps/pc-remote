@@ -257,6 +257,21 @@
         <span class="tool-title">Горячие клавиши</span>
         <span class="tool-sub">свои сочетания</span>
       </button>
+
+      <button id="filesBtn" class="tool tool-wide" type="button" data-session>
+        <span class="tool-icon green">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h4l2 2h6a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 18 19H6a2.5 2.5 0 0 1-2.5-2.5z"></path>
+            <path d="M12 15.5v-5"></path>
+            <path d="m9.5 13 2.5-2.5 2.5 2.5"></path>
+          </svg>
+        </span>
+        <span class="tool-copy">
+          <span class="tool-title">Файлы</span>
+          <span class="tool-sub">скачать с ПК и отправить на ПК</span>
+        </span>
+        <span class="app-open" aria-hidden="true">›</span>
+      </button>
     </section>
 
     <section class="panel bt-panel" aria-label="Bluetooth Audio Receiver">
@@ -280,7 +295,7 @@
       <p id="btCheckedAt" class="bt-checked-at" hidden></p>
     </section>
 
-    <p class="footer">Домашняя сеть · приложение <span id="appVersion">1.1.5</span></p>
+    <p class="footer">Домашняя сеть · приложение <span id="appVersion">1.1.6</span></p>
   </main>
 
   <div id="sheetBackdrop" class="backdrop" hidden></div>
@@ -308,8 +323,8 @@
       <div id="discoverResults" class="discover-results"></div>
 
       <label class="field">
-        <span>IP-адрес ПК</span>
-        <input id="ipInput" type="text" inputmode="decimal" autocomplete="off" placeholder="192.168.31.71">
+        <span>Адрес ПК</span>
+        <input id="ipInput" type="text" inputmode="url" autocomplete="off" placeholder="192.168.1.65 или HYPER">
       </label>
 
       <label class="field">
@@ -330,7 +345,7 @@
 
       <button id="testBtn" class="wide-btn ghost" type="button">Проверить подключение</button>
       <p id="networkNote" class="sheet-note"></p>
-      <p class="sheet-note dim">IP, MAC и токен показаны в окне установки агента на ПК. Токен также хранится в файле config.json.</p>
+      <p class="sheet-note dim">Можно указать IP-адрес или имя ПК (например, HYPER). Имя помогает, если адрес меняется. IP, MAC и токен показаны в окне установки агента; токен также хранится в config.json.</p>
 
       <div id="updateBox" class="settings-section">
         <div class="settings-section-head">
@@ -403,6 +418,76 @@
         </div>
         <button id="resetHotkeys" class="wide-btn ghost" type="button">Восстановить стандартные</button>
       </div>
+    </div>
+  </section>
+
+  <div id="filesBackdrop" class="backdrop" hidden></div>
+  <section id="filesSheet" class="sheet files-sheet" role="dialog" aria-modal="true" aria-labelledby="filesTitle" hidden>
+    <div class="sheet-grip" aria-hidden="true"></div>
+    <header class="sheet-head">
+      <div>
+        <h2 id="filesTitle">Файлы</h2>
+        <p id="filesSubtitle">Рабочий стол</p>
+      </div>
+      <button id="closeFiles" class="icon-btn small" type="button" aria-label="Закрыть">✕</button>
+    </header>
+    <div class="sheet-body">
+      <div class="files-toolbar">
+        <button id="filesUp" class="icon-btn small" type="button" aria-label="На уровень выше">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 19V5"></path>
+            <path d="m6.5 10.5 5.5-5.5 5.5 5.5"></path>
+          </svg>
+        </button>
+        <button id="filesRefresh" class="icon-btn small" type="button" aria-label="Обновить список">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+            <path d="M21 3v6h-6"></path>
+          </svg>
+        </button>
+        <button id="filesUpload" class="wide-btn files-upload-btn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 16V4"></path>
+            <path d="m6.5 9.5 5.5-5.5 5.5 5.5"></path>
+            <path d="M5 20h14"></path>
+          </svg>
+          Загрузить с телефона
+        </button>
+      </div>
+
+      <div id="filesRoots" class="files-roots" role="group" aria-label="Быстрые папки"></div>
+      <div id="filesPath" class="files-path"></div>
+      <div id="filesList" class="apps-list files-list"></div>
+
+      <div id="filesUploadBox" class="files-upload-box" hidden>
+        <div class="files-upload-info">
+          <strong id="filesUploadName"></strong>
+          <span id="filesUploadMeta"></span>
+        </div>
+        <div class="files-upload-actions">
+          <button id="filesUploadSend" class="primary-btn" type="button">Отправить</button>
+          <button id="filesUploadCancel" class="ghost-btn" type="button">Отмена</button>
+        </div>
+      </div>
+
+      <div id="filesProgress" class="files-progress" hidden>
+        <div class="files-progress-row">
+          <span id="filesProgressText">Передаю файл…</span>
+          <button id="filesProgressCancel" class="icon-btn small" type="button" aria-label="Отменить передачу">✕</button>
+        </div>
+        <div class="files-progress-track"><span id="filesProgressBar"></span></div>
+      </div>
+
+      <div id="filesResult" class="files-result" hidden>
+        <span id="filesResultText"></span>
+        <button id="filesResultOpen" class="ghost-btn small" type="button" hidden>Открыть</button>
+      </div>
+
+      <label class="files-hidden-toggle">
+        <input id="filesShowHidden" type="checkbox">
+        <span>Показывать скрытые файлы</span>
+      </label>
+      <p class="sheet-note dim">Скачанное сохраняется в «Загрузки → PC Remote». Загрузка с телефона — в открытую на ПК папку.</p>
     </div>
   </section>
 

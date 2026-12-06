@@ -20,8 +20,10 @@ import hmac
 import json
 import logging
 import logging.handlers
+import mimetypes
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -30,9 +32,9 @@ import time
 import uuid
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
-APP_VERSION = "1.1.5"
+APP_VERSION = "1.1.6"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_PATH = os.path.join(BASE_DIR, "session_helper.log")
@@ -53,6 +55,14 @@ CONFIG = {}
 CATALOG_LOCK = threading.Lock()
 CATALOG_CACHE = {"at": 0.0, "apps": []}
 CATALOG_TTL = 300.0
+
+MAX_UPLOAD_BYTES = 32 * 1024 * 1024 * 1024
+FILE_ATTRIBUTE_HIDDEN = 0x2
+RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 
 log = logging.getLogger("pcremote.session")
 
@@ -1360,6 +1370,172 @@ def bluetooth_control(action):
 
 
 # --------------------------------------------------------------------------
+# Файлы
+# --------------------------------------------------------------------------
+
+FILE_ROOTS_LOCK = threading.Lock()
+FILE_ROOTS_CACHE = {"at": 0.0, "items": []}
+FILE_ROOTS_TTL = 30.0
+
+
+def shell_folder(csidl, fallback):
+    """Возвращает настоящий путь папки Windows с учётом OneDrive."""
+    if IS_WINDOWS:
+        try:
+            buffer = ctypes.create_unicode_buffer(260)
+            result = ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buffer)
+            if result == 0 and buffer.value:
+                return buffer.value
+        except Exception:  # noqa: BLE001 — путь нужен только для удобства
+            pass
+    return fallback
+
+
+def build_file_roots():
+    home = os.path.expanduser("~")
+    candidates = [
+        ("desktop", "Рабочий стол", shell_folder(0x10, os.path.join(home, "Desktop"))),
+        ("downloads", "Загрузки", shell_folder(0x3E, os.path.join(home, "Downloads"))),
+        ("documents", "Документы", shell_folder(0x05, os.path.join(home, "Documents"))),
+        ("pictures", "Изображения", shell_folder(0x27, os.path.join(home, "Pictures"))),
+        ("videos", "Видео", shell_folder(0x0E, os.path.join(home, "Videos"))),
+        ("music", "Музыка", shell_folder(0x0B, os.path.join(home, "Music"))),
+        ("home", "Домашняя папка", home),
+    ]
+    roots = []
+    seen = set()
+    for key, label, path in candidates:
+        if not path:
+            continue
+        try:
+            if not os.path.isdir(path):
+                continue
+        except OSError:
+            continue
+        normalized = os.path.normcase(os.path.normpath(path))
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        roots.append({"id": key, "label": label, "path": path})
+    if IS_WINDOWS:
+        try:
+            mask = int(ctypes.windll.kernel32.GetLogicalDrives())
+        except Exception:  # noqa: BLE001
+            mask = 0
+        for index, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+            if not mask & (1 << index):
+                continue
+            path = letter + ":\\"
+            try:
+                if not os.path.isdir(path):
+                    continue
+            except OSError:
+                continue
+            roots.append({"id": "drive_" + letter, "label": "Диск " + letter, "path": path})
+    return roots
+
+
+def file_roots():
+    now = time.time()
+    with FILE_ROOTS_LOCK:
+        cached = FILE_ROOTS_CACHE["items"]
+        if cached and now - FILE_ROOTS_CACHE["at"] < FILE_ROOTS_TTL:
+            return [dict(item) for item in cached]
+    items = build_file_roots()
+    with FILE_ROOTS_LOCK:
+        FILE_ROOTS_CACHE["at"] = now
+        FILE_ROOTS_CACHE["items"] = items
+    return [dict(item) for item in items]
+
+
+def resolve_path(value):
+    raw = str(value or "").strip().strip('"')
+    if "\x00" in raw:
+        raise ValueError("Недопустимый путь")
+    if not raw:
+        roots = file_roots()
+        if roots:
+            return roots[0]["path"]
+        return os.path.expanduser("~")
+    raw = os.path.expandvars(os.path.expanduser(raw))
+    return os.path.abspath(raw)
+
+
+def safe_filename(value):
+    name = str(value or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", name).strip(" .")
+    if not name:
+        name = "file"
+    base, extension = os.path.splitext(name)
+    if base.upper() in RESERVED_NAMES:
+        base = "_" + base
+    if len(base) > 180:
+        base = base[:180]
+    if len(extension) > 20:
+        extension = extension[:20]
+    return (base + extension) or "file"
+
+
+def unique_file_path(folder, name):
+    candidate = os.path.join(folder, name)
+    if not os.path.exists(candidate):
+        return candidate
+    base, extension = os.path.splitext(name)
+    for index in range(1, 10000):
+        candidate = os.path.join(folder, "{0} ({1}){2}".format(base, index, extension))
+        if not os.path.exists(candidate):
+            return candidate
+    raise ValueError("Не удалось подобрать имя файла")
+
+
+def list_directory(value):
+    path = resolve_path(value)
+    if not os.path.isdir(path):
+        raise ValueError("Папка не найдена")
+    entries = []
+    truncated = False
+    try:
+        with os.scandir(path) as iterator:
+            for entry in iterator:
+                try:
+                    status = entry.stat()
+                    is_dir = entry.is_dir()
+                except OSError:
+                    continue
+                name = entry.name
+                hidden = bool(getattr(status, "st_file_attributes", 0) & FILE_ATTRIBUTE_HIDDEN)
+                if name.startswith("."):
+                    hidden = True
+                entries.append(
+                    {
+                        "name": name,
+                        "path": entry.path,
+                        "is_dir": bool(is_dir),
+                        "size": 0 if is_dir else int(status.st_size),
+                        "mtime": int(status.st_mtime),
+                        "hidden": hidden,
+                    }
+                )
+    except PermissionError as error:
+        raise ValueError("Нет доступа к папке") from error
+    entries.sort(key=lambda item: (not item["is_dir"], item["name"].casefold()))
+    if len(entries) > 1200:
+        entries = entries[:1200]
+        truncated = True
+    parent = os.path.dirname(path)
+    if os.path.normcase(parent) == os.path.normcase(path):
+        parent = ""
+    return {
+        "ok": True,
+        "path": path,
+        "parent": parent,
+        "entries": entries,
+        "truncated": truncated,
+        "roots": file_roots(),
+    }
+
+
+# --------------------------------------------------------------------------
 # HTTP-сервер
 # --------------------------------------------------------------------------
 
@@ -1400,6 +1576,96 @@ class SessionHandler(BaseHTTPRequestHandler):
             raise ValueError("Неверный JSON") from error
         return data if isinstance(data, dict) else {}
 
+    def send_file(self, value):
+        path = resolve_path(value)
+        if not os.path.isfile(path):
+            self.send_json(404, {"ok": False, "error": "Файл не найден"})
+            return
+        try:
+            size = os.path.getsize(path)
+        except OSError as error:
+            self.send_json(404, {"ok": False, "error": "Файл недоступен: " + str(error)})
+            return
+        name = os.path.basename(path)
+        content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        ascii_name = name.encode("ascii", "replace").decode("ascii").replace('"', "_")
+        encoded_name = quote(name, safe="")
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size))
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="{0}"; filename*=UTF-8\'\'{1}'.format(
+                    ascii_name, encoded_name
+                ),
+            )
+            self.send_header("X-File-Name", encoded_name)
+            self.send_header("X-File-Size", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            with open(path, "rb") as handle:
+                while True:
+                    chunk = handle.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            log.info("Скачивание прервано: %s", name)
+        except OSError as error:
+            log.warning("Не удалось отдать файл %s: %s", path, error)
+
+    def receive_upload(self, folder_value, name_value):
+        folder = resolve_path(folder_value)
+        if not os.path.isdir(folder):
+            raise ValueError("Папка для сохранения не найдена")
+        length_header = self.headers.get("Content-Length")
+        if length_header is None:
+            raise ValueError("Не указан размер файла")
+        try:
+            length = int(length_header)
+        except ValueError as error:
+            raise ValueError("Неверный размер файла") from error
+        if length < 0 or length > MAX_UPLOAD_BYTES:
+            raise ValueError("Файл слишком большой")
+        name = safe_filename(name_value)
+        try:
+            free = shutil.disk_usage(folder).free
+        except OSError:
+            free = 0
+        if free and length > free - 32 * 1024 * 1024:
+            raise ValueError("На диске ПК недостаточно места")
+        target = unique_file_path(folder, name)
+        temp = os.path.join(folder, ".pcremote-upload-" + uuid.uuid4().hex + ".part")
+        log.info("Загрузка файла: %s (%s байт) в %s", name, length, folder)
+        try:
+            with open(temp, "wb") as handle:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(262144, remaining))
+                    if not chunk:
+                        raise ValueError("Загрузка оборвалась")
+                    handle.write(chunk)
+                    remaining -= len(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, target)
+        except Exception:
+            try:
+                if os.path.exists(temp):
+                    os.remove(temp)
+            except OSError:
+                pass
+            raise
+        log.info("Файл сохранён: %s", target)
+        return {
+            "ok": True,
+            "path": target,
+            "name": os.path.basename(target),
+            "folder": folder,
+            "size": length,
+        }
+
     def handle_request(self, method):
         client = self.client_address[0]
         if client not in ("127.0.0.1", "::1"):
@@ -1429,6 +1695,21 @@ class SessionHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            if path == "/files" and method == "GET":
+                folder = (query.get("path") or [""])[0]
+                self.send_json(200, list_directory(folder))
+                return
+
+            if path == "/file" and method == "GET":
+                self.send_file((query.get("path") or [""])[0])
+                return
+
+            if path == "/file" and method == "POST":
+                folder = (query.get("path") or [""])[0]
+                name = (query.get("name") or [""])[0]
+                self.send_json(200, self.receive_upload(folder, name))
+                return
+
             if path == "/volume" and method == "POST":
                 data = self.read_json()
                 ok, message = send_volume(data.get("steps", 0), bool(data.get("mute")))
