@@ -136,7 +136,7 @@
     confirmOpen: false,
     appVisible: true,
     pollTimer: null,
-    currentVersion: '1.1.7',
+    currentVersion: '1.1.8',
     currentVersionCode: 0,
     shotOpen: false,
     shotBusy: false,
@@ -192,9 +192,13 @@
       busy: false,
       pending: '',
       known: false,
-      running: false,
-      available: false,
-      pid: null,
+      installed: false,
+      connected: false,
+      status: '',
+      reason: '',
+      mode: '',
+      modeLabel: '',
+      modes: [],
       error: '',
     },
     update: {
@@ -2189,31 +2193,86 @@
   }
 
   // ------------------------------------------------------------------
-  // WARP AutoContinue
+  // Cloudflare WARP / Cloudflare One
   // ------------------------------------------------------------------
 
   function warpSupported() {
     if (!state.info) return false;
-    if (!versionAtLeast(state.info.agent_version, '1.1.5')) return false;
+    if (!versionAtLeast(state.info.agent_version, '1.1.8')) return false;
     const session = state.info.session;
-    return Boolean(session && session.ok && versionAtLeast(session.version, '1.1.5'));
+    return Boolean(session && session.ok && versionAtLeast(session.version, '1.1.8'));
+  }
+
+  function cloudflareModeLabel(mode, fallback) {
+    const list = Array.isArray(state.warp.modes) ? state.warp.modes : [];
+    const found = list.find((item) => item && item.id === mode);
+    if (found && found.label) return found.label;
+    return fallback || mode || '';
+  }
+
+  function syncWarpModeSelect() {
+    if (!els.warpModeSelect) return;
+    const modes = Array.isArray(state.warp.modes) ? state.warp.modes : [];
+    const current = String(state.warp.mode || '');
+    const signature = modes.map((m) => `${m.id}:${m.label}`).join('|');
+    if (els.warpModeSelect.dataset.signature !== signature) {
+      els.warpModeSelect.innerHTML = '';
+      if (!modes.length) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'Режим недоступен';
+        els.warpModeSelect.appendChild(opt);
+      } else {
+        for (const mode of modes) {
+          const opt = document.createElement('option');
+          opt.value = String(mode.id || '');
+          opt.textContent = String(mode.label || mode.id || '');
+          els.warpModeSelect.appendChild(opt);
+        }
+      }
+      els.warpModeSelect.dataset.signature = signature;
+    }
+    if (current && modes.some((m) => m.id === current)) {
+      els.warpModeSelect.value = current;
+    } else if (!current && els.warpModeSelect.options.length) {
+      els.warpModeSelect.selectedIndex = 0;
+    }
+  }
+
+  function applyWarpData(data) {
+    state.warp.known = true;
+    state.warp.installed = Boolean(data.installed || data.available);
+    state.warp.connected = Boolean(data.connected);
+    state.warp.status = String(data.status || '');
+    state.warp.reason = String(data.reason || '');
+    state.warp.mode = String(data.mode || '');
+    state.warp.modeLabel = String(data.mode_label || cloudflareModeLabel(data.mode, data.mode_raw || ''));
+    if (Array.isArray(data.modes) && data.modes.length) {
+      state.warp.modes = data.modes.map((m) => ({
+        id: String(m.id || ''),
+        label: String(m.label || m.id || ''),
+      })).filter((m) => m.id);
+    }
+    state.warp.error = data.error ? String(data.error) : '';
   }
 
   async function refreshWarp(options = {}) {
     if (!state.online) {
       state.warp.known = false;
-      state.warp.running = false;
-      state.warp.available = false;
-      state.warp.pid = null;
+      state.warp.installed = false;
+      state.warp.connected = false;
+      state.warp.status = '';
+      state.warp.reason = '';
       state.warp.error = '';
       renderWarp();
       return;
     }
     if (!warpSupported()) {
       state.warp.known = false;
-      state.warp.running = false;
-      state.warp.available = false;
-      state.warp.pid = null;
+      state.warp.installed = false;
+      state.warp.connected = false;
+      state.warp.status = '';
+      state.warp.reason = '';
       state.warp.error = '';
       renderWarp();
       return;
@@ -2222,18 +2281,15 @@
     state.warp.loading = true;
     renderWarp();
     try {
-      const data = await apiRequest(activeConfig(), '/warp', 'GET', null, 8000);
-      state.warp.known = true;
-      state.warp.running = Boolean(data.running);
-      state.warp.available = Boolean(data.available || data.running);
-      state.warp.pid = data.pid || null;
-      state.warp.error = '';
+      const data = await apiRequest(activeConfig(), '/cloudflare', 'GET', null, 12000);
+      applyWarpData(data);
     } catch (error) {
       state.warp.known = false;
-      state.warp.running = false;
-      state.warp.available = false;
-      state.warp.pid = null;
-      state.warp.error = error.message || 'Не удалось проверить';
+      state.warp.installed = false;
+      state.warp.connected = false;
+      state.warp.status = '';
+      state.warp.reason = '';
+      state.warp.error = error.message || 'Не удалось проверить Cloudflare WARP';
       if (options.manual) showToast(state.warp.error, 'error', 4000);
     } finally {
       state.warp.loading = false;
@@ -2243,28 +2299,55 @@
 
   async function toggleWarp() {
     if (state.warp.busy || state.warp.loading || !state.online || !warpSupported()) return;
-    const action = state.warp.running ? 'stop' : 'start';
-    const previous = state.warp.running;
+    const action = state.warp.connected ? 'disconnect' : 'connect';
+    const previous = state.warp.connected;
     state.warp.busy = true;
     state.warp.pending = action;
-    state.warp.running = action === 'start';
+    state.warp.connected = action === 'connect';
     state.warp.error = '';
     renderWarp();
     try {
-      const data = await apiRequest(activeConfig(), '/warp', 'POST', { action }, 22000);
-      state.warp.known = true;
-      state.warp.running = Boolean(data.running);
-      state.warp.available = Boolean(data.available || data.running);
-      state.warp.pid = data.pid || null;
-      state.warp.error = '';
+      const data = await apiRequest(activeConfig(), '/cloudflare', 'POST', { action }, 45000);
+      applyWarpData(data);
       vibrate(30);
       showToast(
         data.message ||
-          (action === 'start' ? 'WARP AutoContinue включён' : 'WARP AutoContinue выключен')
+          (action === 'connect' ? 'Cloudflare WARP подключён' : 'Cloudflare WARP отключён')
       );
     } catch (error) {
-      state.warp.running = previous;
-      state.warp.error = error.message || 'Команда не выполнена';
+      state.warp.connected = previous;
+      state.warp.error = error.message || 'Команда Cloudflare WARP не выполнена';
+      showToast(state.warp.error, 'error', 4500);
+    } finally {
+      state.warp.busy = false;
+      state.warp.pending = '';
+      renderWarp();
+    }
+  }
+
+  async function setWarpMode(mode) {
+    const nextMode = String(mode || '').trim();
+    if (!nextMode || state.warp.busy || state.warp.loading || !state.online || !warpSupported()) return;
+    if (nextMode === state.warp.mode) return;
+    const previous = state.warp.mode;
+    state.warp.busy = true;
+    state.warp.pending = 'mode';
+    state.warp.error = '';
+    renderWarp();
+    try {
+      const data = await apiRequest(
+        activeConfig(),
+        '/cloudflare',
+        'POST',
+        { action: 'set_mode', mode: nextMode },
+        30000
+      );
+      applyWarpData(data);
+      vibrate(20);
+      showToast(data.message || ('Режим: ' + (data.mode_label || nextMode)));
+    } catch (error) {
+      state.warp.mode = previous;
+      state.warp.error = error.message || 'Не удалось изменить режим';
       showToast(state.warp.error, 'error', 4500);
     } finally {
       state.warp.busy = false;
@@ -2284,39 +2367,56 @@
       text = 'ПК не отвечает';
       className += ' off';
     } else if (!supported) {
-      text = 'Обновите агент на ПК до 1.1.5';
+      text = 'Обновите агент на ПК до 1.1.8';
       className += ' warn';
     } else if (warp.error) {
       text = warp.error;
       className += ' error';
     } else if (warp.busy) {
-      text = warp.pending === 'start' ? 'Включаю…' : 'Выключаю…';
+      if (warp.pending === 'connect') text = 'Подключаю…';
+      else if (warp.pending === 'disconnect') text = 'Отключаю…';
+      else if (warp.pending === 'mode') text = 'Меняю режим…';
+      else text = 'Выполняю…';
       className += ' checking';
     } else if (warp.loading && !warp.known) {
       text = 'Проверяю…';
       className += ' checking';
     } else if (!warp.known) {
       text = 'Нет данных';
-    } else if (warp.running) {
-      text = 'Работает' + (warp.pid ? ' · PID ' + warp.pid : '');
+    } else if (!warp.installed) {
+      text = 'Cloudflare WARP не найден на ПК';
+      className += ' off';
+    } else if (warp.connected) {
+      text = 'Подключён';
+      if (warp.modeLabel) text += ' · ' + warp.modeLabel;
       className += ' on';
-    } else if (warp.available) {
-      text = 'Остановлен';
     } else {
-      text = 'Не найден на ПК';
+      text = warp.status || 'Отключён';
+      if (warp.modeLabel) text += ' · ' + warp.modeLabel;
       className += ' off';
     }
     els.warpState.textContent = text;
     els.warpState.className = className;
-    els.warpToggle.checked = Boolean(warp.running);
+    els.warpToggle.checked = Boolean(warp.connected);
     els.warpToggle.disabled =
       !supported ||
       busy ||
       !state.online ||
-      Boolean(warp.error) ||
-      (warp.known && !warp.available && !warp.running);
+      !warp.known ||
+      !warp.installed;
+    if (els.warpModeSelect) {
+      syncWarpModeSelect();
+      els.warpModeSelect.disabled =
+        !supported ||
+        busy ||
+        !state.online ||
+        !warp.known ||
+        !warp.installed ||
+        !Array.isArray(warp.modes) ||
+        warp.modes.length === 0;
+    }
     if (els.warpPanel) {
-      els.warpPanel.classList.toggle('running', supported && Boolean(warp.running));
+      els.warpPanel.classList.toggle('running', supported && Boolean(warp.connected));
     }
   }
 
@@ -2895,6 +2995,7 @@
       'warpPanel',
       'warpState',
       'warpToggle',
+      'warpModeSelect',
       'btState',
       'btCheckedAt',
       'btRefresh',
@@ -3128,6 +3229,9 @@
     els.btOpen.addEventListener('click', () => btAction('open'));
     els.btClose.addEventListener('click', () => btAction('close'));
     els.warpToggle.addEventListener('change', toggleWarp);
+    if (els.warpModeSelect) {
+      els.warpModeSelect.addEventListener('change', () => setWarpMode(els.warpModeSelect.value));
+    }
 
     els.updateBanner.addEventListener('click', () => {
       openSettings();
@@ -3205,7 +3309,7 @@
     renderShutdownTimer();
 
     try {
-      state.currentVersion = Bridge.getVersion() || '1.1.7';
+      state.currentVersion = Bridge.getVersion() || '1.1.8';
       state.currentVersionCode = Number(Bridge.getVersionCode() || 0) || 0;
       els.appVersion.textContent = state.currentVersion;
     } catch (error) {

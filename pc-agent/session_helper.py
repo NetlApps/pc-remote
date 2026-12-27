@@ -34,7 +34,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-APP_VERSION = "1.1.7"
+APP_VERSION = "1.1.8"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_PATH = os.path.join(BASE_DIR, "session_helper.log")
@@ -48,6 +48,38 @@ BT_OPEN_BUTTON_ID = "OpenAudioPlaybackConnectionButtonButton"
 BT_CLOSE_BUTTON_ID = "CloseAudioPlaybackConnectionButtonButton"
 WARP_APP_NAME = "WARP AutoContinue"
 WARP_EXE_NAME = "WARP AutoContinue.exe"
+
+CLOUDFLARE_APP_NAME = "Cloudflare WARP"
+WARP_CLI_NAME = "warp-cli.exe"
+CLOUDFLARE_MODES = [
+    {"id": "warp", "label": "WARP"},
+    {"id": "doh", "label": "DNS через HTTPS (DoH)"},
+    {"id": "warp+doh", "label": "WARP + DoH"},
+    {"id": "dot", "label": "DNS через TLS (DoT)"},
+    {"id": "warp+dot", "label": "WARP + DoT"},
+    {"id": "proxy", "label": "Прокси (SOCKS5)"},
+    {"id": "tunnel_only", "label": "Только туннель"},
+]
+_CLOUDFLARE_MODE_IDS = {item["id"] for item in CLOUDFLARE_MODES}
+_CLOUDFLARE_MODE_LABELS = {item["id"]: item["label"] for item in CLOUDFLARE_MODES}
+_CLOUDFLARE_MODE_ALIASES = {
+    "warp": "warp",
+    "doh": "doh",
+    "warp+doh": "warp+doh",
+    "warp+dns-over-https": "warp+doh",
+    "warpwithdnsoverhttps": "warp+doh",
+    "dns-over-https": "doh",
+    "dnsoverhttps": "doh",
+    "dot": "dot",
+    "warp+dot": "warp+dot",
+    "warp+dns-over-tls": "warp+dot",
+    "warpwithdnsovertls": "warp+dot",
+    "dns-over-tls": "dot",
+    "dnsovertls": "dot",
+    "proxy": "proxy",
+    "tunnel_only": "tunnel_only",
+    "tunnelonly": "tunnel_only",
+}
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 SW_SHOWMINNOACTIVE = 7
 
@@ -1120,6 +1152,297 @@ def warp_control(action):
 
 
 # --------------------------------------------------------------------------
+# Cloudflare WARP / Cloudflare One (warp-cli)
+# --------------------------------------------------------------------------
+
+
+def cloudflare_cli_candidates():
+    configured = str(CONFIG.get("warp_cli") or CONFIG.get("cloudflare_cli") or "").strip()
+    candidates = []
+    if configured:
+        candidates.append(os.path.expandvars(os.path.expanduser(configured)))
+    which = shutil.which("warp-cli") or shutil.which(WARP_CLI_NAME)
+    if which:
+        candidates.append(which)
+    roots = [
+        os.environ.get("ProgramFiles") or r"C:\Program Files",
+        os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)",
+        os.environ.get("LOCALAPPDATA") or "",
+    ]
+    for root in roots:
+        if not root:
+            continue
+        candidates.append(os.path.join(root, "Cloudflare", "Cloudflare WARP", WARP_CLI_NAME))
+    seen = set()
+    result = []
+    for path in candidates:
+        if not path:
+            continue
+        norm = os.path.normcase(os.path.abspath(path))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        result.append(path)
+    return result
+
+
+def find_cloudflare_cli():
+    for path in cloudflare_cli_candidates():
+        if path and os.path.isfile(path):
+            return path
+    return ""
+
+
+def _run_cloudflare_cli(args, timeout=20):
+    path = find_cloudflare_cli()
+    if not path:
+        return None, "", "Cloudflare WARP не найден на ПК", path
+    try:
+        completed = subprocess.run(
+            [path, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW if IS_WINDOWS else 0,
+        )
+    except FileNotFoundError:
+        return None, "", "Cloudflare WARP не найден на ПК", path
+    except subprocess.TimeoutExpired:
+        return None, "", "Cloudflare WARP не ответил вовремя", path
+    except Exception as error:  # noqa: BLE001
+        return None, "", "Ошибка запуска warp-cli: " + str(error), path
+
+    output = "\n".join(
+        part for part in [(completed.stdout or "").strip(), (completed.stderr or "").strip()] if part
+    ).strip()
+    return completed, output, "", path
+
+
+def _normalize_cloudflare_mode(value):
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    lowered = raw.lower().replace("_", "-").replace(" ", "")
+    compact = lowered.replace("+", "+")
+    aliases = {
+        "warp": "warp",
+        "doh": "doh",
+        "dns-over-https": "doh",
+        "dnsoverhttps": "doh",
+        "warp+doh": "warp+doh",
+        "warp+dns-over-https": "warp+doh",
+        "warpwithdnsoverhttps": "warp+doh",
+        "dot": "dot",
+        "dns-over-tls": "dot",
+        "dnsovertls": "dot",
+        "warp+dot": "warp+dot",
+        "warp+dns-over-tls": "warp+dot",
+        "warpwithdnsovertls": "warp+dot",
+        "proxy": "proxy",
+        "tunnelonly": "tunnel_only",
+        "tunnel-only": "tunnel_only",
+    }
+    if compact in aliases:
+        return aliases[compact]
+    # internal names from settings
+    if "warpwithdnsoverhttps" in compact:
+        return "warp+doh"
+    if "warpwithdnsovertls" in compact:
+        return "warp+dot"
+    if "dnsoverhttps" in compact:
+        return "doh"
+    if "dnsovertls" in compact:
+        return "dot"
+    if "tunnelonly" in compact:
+        return "tunnel_only"
+    if compact == "warp":
+        return "warp"
+    return ""
+
+
+def _parse_cloudflare_status(output):
+    text = str(output or "")
+    status = ""
+    reason = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        lower = line.lower()
+        if lower.startswith("status update:"):
+            status = line.split(":", 1)[1].strip()
+        elif lower.startswith("reason:"):
+            reason = line.split(":", 1)[1].strip()
+    return status, reason
+
+
+def _parse_cloudflare_mode(output):
+    for raw_line in str(output or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "mode:" not in line.lower():
+            continue
+        value = line.split(":", 1)[1].strip()
+        # Mode line can be "Mode: WarpWithDnsOverHttps" or "Mode: Warp"
+        normalized = _normalize_cloudflare_mode(value)
+        if normalized:
+            return normalized, value
+        # Try tokenizing e.g. "WarpWithDnsOverHttps"
+        token = value.split()[0].strip() if value else ""
+        normalized = _normalize_cloudflare_mode(token)
+        if normalized:
+            return normalized, value
+    return "", ""
+
+
+def _cloudflare_connected(status_text):
+    status = str(status_text or "").strip().lower()
+    if not status:
+        return False
+    if "disconnected" in status:
+        return False
+    if "connecting" in status:
+        return False
+    return status.startswith("connected") or "connected" in status
+
+
+def cloudflare_status():
+    path = find_cloudflare_cli()
+    if not path:
+        return {
+            "ok": True,
+            "name": CLOUDFLARE_APP_NAME,
+            "installed": False,
+            "available": False,
+            "connected": False,
+            "status": "",
+            "reason": "",
+            "mode": "",
+            "mode_label": "",
+            "mode_raw": "",
+            "modes": CLOUDFLARE_MODES,
+            "path": "",
+            "error": "Cloudflare WARP не найден на ПК",
+        }
+
+    status_proc, status_out, status_err, _ = _run_cloudflare_cli(["status"], timeout=15)
+    settings_proc, settings_out, settings_err, _ = _run_cloudflare_cli(["settings"], timeout=15)
+
+    status_text, reason = _parse_cloudflare_status(status_out)
+    mode, mode_raw = _parse_cloudflare_mode(settings_out)
+
+    error = ""
+    if status_proc is None and settings_proc is None:
+        error = status_err or settings_err or "Cloudflare WARP не ответил"
+    elif status_proc is not None and status_proc.returncode != 0 and not status_text:
+        error = status_out or "Не удалось получить статус Cloudflare WARP"
+    elif settings_proc is not None and settings_proc.returncode != 0 and not mode and not error:
+        # settings may fail on some configs; don't hide status
+        pass
+
+    return {
+        "ok": True,
+        "name": CLOUDFLARE_APP_NAME,
+        "installed": True,
+        "available": True,
+        "connected": _cloudflare_connected(status_text),
+        "status": status_text,
+        "reason": reason,
+        "mode": mode,
+        "mode_label": _CLOUDFLARE_MODE_LABELS.get(mode, mode_raw or mode),
+        "mode_raw": mode_raw,
+        "modes": CLOUDFLARE_MODES,
+        "path": path,
+        "error": error,
+    }
+
+
+def cloudflare_control(action, mode=None):
+    action = str(action or "status").strip().lower()
+    if action == "status":
+        status = cloudflare_status()
+        return bool(status.get("installed")), "", status
+
+    if action in ("toggle",):
+        current = cloudflare_status()
+        if not current.get("installed"):
+            return False, current.get("error") or "Cloudflare WARP не найден на ПК", current
+        action = "disconnect" if current.get("connected") else "connect"
+
+    if action == "set_mode":
+        requested = _normalize_cloudflare_mode(mode)
+        if requested not in _CLOUDFLARE_MODE_IDS:
+            status = cloudflare_status()
+            return False, "Неизвестный режим Cloudflare WARP", status
+        proc, output, err, _ = _run_cloudflare_cli(["mode", requested], timeout=20)
+        if proc is None:
+            status = cloudflare_status()
+            status["error"] = err
+            return False, err, status
+        if proc.returncode != 0:
+            status = cloudflare_status()
+            msg = output or err or "Не удалось изменить режим"
+            status["error"] = msg
+            return False, msg, status
+        time.sleep(0.4)
+        status = cloudflare_status()
+        label = _CLOUDFLARE_MODE_LABELS.get(requested, requested)
+        return True, "Режим: " + label, status
+
+    if action == "connect":
+        proc, output, err, _ = _run_cloudflare_cli(["connect"], timeout=25)
+        if proc is None:
+            status = cloudflare_status()
+            status["error"] = err
+            return False, err, status
+        if proc.returncode != 0:
+            status = cloudflare_status()
+            msg = output or err or "Не удалось подключить Cloudflare WARP"
+            status["error"] = msg
+            return False, msg, status
+        # wait a bit for status to settle
+        deadline = time.time() + 8.0
+        status = cloudflare_status()
+        while time.time() < deadline:
+            if status.get("connected"):
+                break
+            time.sleep(0.7)
+            status = cloudflare_status()
+        if not status.get("connected"):
+            # may still be connecting; report current state but not as hard failure
+            msg = "Команда отправлена: " + (status.get("status") or "подключение")
+            return True, msg, status
+        return True, "Cloudflare WARP подключён", status
+
+    if action == "disconnect":
+        proc, output, err, _ = _run_cloudflare_cli(["disconnect"], timeout=25)
+        if proc is None:
+            status = cloudflare_status()
+            status["error"] = err
+            return False, err, status
+        if proc.returncode != 0:
+            status = cloudflare_status()
+            msg = output or err or "Не удалось отключить Cloudflare WARP"
+            status["error"] = msg
+            return False, msg, status
+        deadline = time.time() + 8.0
+        status = cloudflare_status()
+        while time.time() < deadline:
+            if not status.get("connected"):
+                break
+            time.sleep(0.7)
+            status = cloudflare_status()
+        if status.get("connected"):
+            msg = "Команда отправлена: " + (status.get("status") or "отключение")
+            return True, msg, status
+        return True, "Cloudflare WARP отключён", status
+
+    status = cloudflare_status()
+    return False, "Неизвестное действие Cloudflare WARP", status
+
+
+# --------------------------------------------------------------------------
 # Bluetooth Audio Receiver (UWP)
 # --------------------------------------------------------------------------
 
@@ -1780,6 +2103,19 @@ class SessionHandler(BaseHTTPRequestHandler):
             if path == "/warp" and method == "POST":
                 data = self.read_json()
                 ok, message, status = warp_control(data.get("action"))
+                self.send_json(
+                    200 if ok else 500,
+                    {**status, "ok": ok, "message": message, "error": None if ok else message},
+                )
+                return
+
+            if path == "/cloudflare" and method == "GET":
+                self.send_json(200, cloudflare_status())
+                return
+
+            if path == "/cloudflare" and method == "POST":
+                data = self.read_json()
+                ok, message, status = cloudflare_control(data.get("action"), data.get("mode"))
                 self.send_json(
                     200 if ok else 500,
                     {**status, "ok": ok, "message": message, "error": None if ok else message},

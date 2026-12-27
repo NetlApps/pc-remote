@@ -32,7 +32,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-APP_VERSION = "1.1.7"
+APP_VERSION = "1.1.8"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_PATH = os.path.join(BASE_DIR, "pc_agent.log")
@@ -844,6 +844,10 @@ class AgentHandler(BaseHTTPRequestHandler):
             self.proxy("GET", "/warp", timeout=12)
             return
 
+        if path == "/cloudflare" and method == "GET":
+            self.proxy("GET", "/cloudflare", timeout=20)
+            return
+
         if method == "POST" and path in (
             "/volume",
             "/media",
@@ -853,6 +857,7 @@ class AgentHandler(BaseHTTPRequestHandler):
             "/launch",
             "/bt",
             "/warp",
+            "/cloudflare",
         ):
             try:
                 payload = self.read_json_body()
@@ -868,6 +873,7 @@ class AgentHandler(BaseHTTPRequestHandler):
                 "/launch": 20,
                 "/bt": 40,
                 "/warp": 25,
+                "/cloudflare": 45,
             }
             log.info("Команда %s с %s", path, client)
             self.proxy("POST", path, payload=payload, timeout=timeouts[path])

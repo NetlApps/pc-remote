@@ -138,7 +138,7 @@
       </button>
     </section>
 
-    <section id="warpPanel" class="panel warp-panel" aria-label="WARP AutoContinue">
+    <section id="warpPanel" class="panel warp-panel" aria-label="Cloudflare WARP">
       <div class="warp-row">
         <span class="warp-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -146,13 +146,19 @@
           </svg>
         </span>
         <div class="warp-copy">
-          <h2>WARP AutoContinue</h2>
+          <h2>Cloudflare WARP</h2>
           <p id="warpState" class="warp-state">Проверяю…</p>
         </div>
-        <label class="switch" aria-label="Включить или выключить WARP AutoContinue">
+        <label class="switch" aria-label="Включить или выключить Cloudflare WARP">
           <input id="warpToggle" type="checkbox" role="switch">
           <span class="switch-track"><span class="switch-thumb"></span></span>
         </label>
+      </div>
+      <div class="warp-mode-row">
+        <label class="warp-mode-label" for="warpModeSelect">Режим</label>
+        <select id="warpModeSelect" class="warp-mode-select" disabled>
+          <option value="">Загрузка…</option>
+        </select>
       </div>
     </section>
 
@@ -295,7 +301,7 @@
       <p id="btCheckedAt" class="bt-checked-at" hidden></p>
     </section>
 
-    <p class="footer">Домашняя сеть · приложение <span id="appVersion">1.1.7</span></p>
+    <p class="footer">Домашняя сеть · приложение <span id="appVersion">1.1.8</span></p>
   </main>
 
   <div id="sheetBackdrop" class="backdrop" hidden></div>
@@ -350,7 +356,7 @@
       <div id="updateBox" class="settings-section">
         <div class="settings-section-head">
           <h3>Обновления</h3>
-          <span id="currentVersion" class="version-pill">1.1.7</span>
+          <span id="currentVersion" class="version-pill">1.1.8</span>
         </div>
         <p id="updateStatus" class="sheet-note">Проверка выполняется автоматически при запуске</p>
         <button id="checkUpdatesBtn" class="wide-btn ghost" type="button">Проверить обновления</button>
