@@ -32,7 +32,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-APP_VERSION = "1.1.6"
+APP_VERSION = "1.1.7"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_PATH = os.path.join(BASE_DIR, "pc_agent.log")
@@ -537,6 +537,7 @@ def discovery_loop():
 class AgentHandler(BaseHTTPRequestHandler):
     server_version = "PCRemote/" + APP_VERSION
     sys_version = ""
+    timeout = 120
 
     def do_OPTIONS(self):  # noqa: N802 — имя задано стандартной библиотекой
         self.send_response(204)
@@ -662,6 +663,14 @@ class AgentHandler(BaseHTTPRequestHandler):
         if length < 0 or length > MAX_UPLOAD_BYTES:
             self.send_json(413, {"ok": False, "error": "Файл слишком большой"})
             return
+        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        if transfer_encoding and transfer_encoding != "identity":
+            self.send_json(400, {"ok": False, "error": "Chunked-загрузка не поддерживается"})
+            return
+        content_type = (self.headers.get("Content-Type") or "").lower()
+        if content_type.startswith("multipart/"):
+            self.send_json(400, {"ok": False, "error": "Этот формат загрузки не поддерживается"})
+            return
         connection = None
         try:
             connection = self.session_connection(timeout=120)
@@ -680,6 +689,7 @@ class AgentHandler(BaseHTTPRequestHandler):
             while remaining > 0:
                 chunk = self.rfile.read(min(262144, remaining))
                 if not chunk:
+                    self.close_connection = True
                     raise ConnectionError("тело запроса оборвалось")
                 connection.send(chunk)
                 remaining -= len(chunk)
@@ -692,13 +702,18 @@ class AgentHandler(BaseHTTPRequestHandler):
             except (ValueError, UnicodeDecodeError):
                 data = {"ok": False, "error": "Помощник вернул некорректный ответ"}
             self.send_json(response.status, data)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
             log.info("Загрузка файла прервана клиентом")
-        except Exception as error:  # noqa: BLE001 — ошибка загрузки не должна ронять агент
+        except ConnectionError as error:
+            self.close_connection = True
+            log.info("Загрузка файла прервана: %s", error)
+        except Exception as error:  # noqa: BLE001 - нужно ответить на любой сбой передачи
+            self.close_connection = True
             log.error("Ошибка загрузки файла: %s", error)
             try:
                 self.send_json(503, {"ok": False, "error": "Не удалось сохранить файл на ПК"})
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
         finally:
             if connection is not None:

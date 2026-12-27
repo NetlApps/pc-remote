@@ -664,10 +664,9 @@ public class MainActivity extends Activity {
 
   private JSONObject downloadPcFileInternal(
       String urlText, String token, String fileName, String callbackId) throws Exception {
-    String name = sanitizeFileName(fileName);
-    String mime = guessMime(name);
     HttpURLConnection connection = null;
     Uri itemUri = null;
+    File preQTarget = null;
     boolean success = false;
     AtomicBoolean cancelled = new AtomicBoolean(false);
     transferCancellations.put(callbackId, cancelled);
@@ -676,76 +675,104 @@ public class MainActivity extends Activity {
       connection = (HttpURLConnection) url.openConnection();
       connection.setConnectTimeout(15000);
       connection.setReadTimeout(120000);
-      connection.setRequestProperty("Accept", "application/octet-stream");
+      connection.setRequestMethod("GET");
       connection.setRequestProperty("X-Auth-Token", token == null ? "" : token);
-      connection.setRequestProperty("User-Agent", "PcRemote-Android");
+      connection.setRequestProperty("Accept", "*/*");
       connection.setUseCaches(false);
+
       int code = connection.getResponseCode();
-      if (code < 200 || code >= 300) {
-        String text =
-            readText(code >= 400 ? connection.getErrorStream() : connection.getInputStream());
-        String message = extractError(text);
+      if (code >= 400) {
+        String message = extractError(readText(connection.getErrorStream()));
         if (code == 401) message = "Неверный токен доступа";
-        if (message == null) message = "ПК ответил " + code;
+        else if (code == 403) message = "Доступ запрещён";
+        else if (message == null) message = "ПК ответил " + code;
         throw new IOException(message);
       }
+
+      String rawName =
+          connection.getHeaderField("X-File-Name");
+      String name = sanitizeFileName(
+          rawName == null || rawName.trim().isEmpty() ? fileName : Uri.decode(rawName));
       long total = connection.getContentLengthLong();
-      if (total > MAX_TRANSFER_BYTES) throw new IOException("Файл слишком большой");
+      if (total > MAX_TRANSFER_BYTES) {
+        throw new IOException("Файл слишком большой");
+      }
+      String mime = guessMime(name);
+
       ContentResolver resolver = getContentResolver();
       OutputStream rawOutput;
       String location;
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         ContentValues values = new ContentValues();
-        values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-        values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
-        values.put(
-            MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/PC Remote");
-        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+        values.put(MediaStore.Downloads.MIME_TYPE, mime);
+        values.put(MediaStore.Downloads.IS_PENDING, 1);
+        values.put(MediaStore.Downloads.RELATIVE_PATH, "Download/PC Remote");
         itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-        if (itemUri == null) throw new IOException("Не удалось создать файл в «Загрузках»");
+        if (itemUri == null) {
+          throw new IOException("Не удалось создать файл в Загрузках");
+        }
         rawOutput = resolver.openOutputStream(itemUri);
-        if (rawOutput == null) throw new IOException("Не удалось открыть файл в «Загрузках»");
+        if (rawOutput == null) {
+          throw new IOException("Не удалось открыть файл для записи");
+        }
         location = "Загрузки/PC Remote";
       } else {
-        File external = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-        if (external == null) throw new IOException("Не удалось открыть папку загрузок");
-        File folder = new File(external, "PC Remote");
+        File folder =
+            new File(
+                getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
+                "PC Remote");
         if (!folder.exists() && !folder.mkdirs()) {
-          throw new IOException("Не удалось создать папку для скачивания");
+          throw new IOException("Не удалось создать папку загрузок");
         }
         File target = uniqueDownloadFile(folder, name);
+        preQTarget = target;
         rawOutput = new FileOutputStream(target);
-        name = target.getName();
         location = target.getAbsolutePath();
       }
+
       long sent = 0;
-      long lastProgress = 0;
-      try (InputStream input = new BufferedInputStream(connection.getInputStream());
-          OutputStream output = new BufferedOutputStream(rawOutput)) {
+      try (OutputStream output = new BufferedOutputStream(rawOutput);
+          InputStream input = new BufferedInputStream(connection.getInputStream())) {
         byte[] buffer = new byte[65536];
         int read;
+        long lastProgress = 0;
         while ((read = input.read(buffer)) != -1) {
           if (cancelled.get()) throw new IOException("Отменено");
           output.write(buffer, 0, read);
           sent += read;
+          if (sent > MAX_TRANSFER_BYTES) {
+            throw new IOException("Файл слишком большой");
+          }
           long now = System.currentTimeMillis();
-          if (now - lastProgress >= 250) {
-            sendProgress("__nativeFileProgress", callbackId, sent, total);
+          if (now - lastProgress > 250 || (total > 0 && sent == total)) {
             lastProgress = now;
+            sendProgress("__nativeFileProgress", callbackId, sent, total);
           }
         }
+        output.flush();
       }
-      if (total > 0 && sent != total) throw new IOException("Загрузка оборвалась");
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && itemUri != null) {
-        ContentValues done = new ContentValues();
-        done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-        resolver.update(itemUri, done, null, null);
-        String actualName = queryDisplayName(itemUri);
-        if (actualName != null && !actualName.trim().isEmpty()) name = actualName;
+
+      if (total > 0 && sent != total) {
+        throw new IOException("Скачивание оборвалось");
       }
+
       success = true;
+      if (itemUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        try {
+          ContentValues done = new ContentValues();
+          done.put(MediaStore.Downloads.IS_PENDING, 0);
+          resolver.update(itemUri, done, null, null);
+          String resolvedName = queryDisplayName(itemUri);
+          if (resolvedName != null && !resolvedName.trim().isEmpty()) {
+            name = sanitizeFileName(resolvedName);
+          }
+        } catch (Exception ignored) {
+          // Файл уже скачан; сбой обновления метаданных не должен удалять файл.
+        }
+      }
+
       JSONObject result = new JSONObject();
-      result.put("ok", true);
       result.put("name", name);
       result.put("size", sent);
       result.put("location", location);
@@ -754,14 +781,22 @@ public class MainActivity extends Activity {
       return result;
     } finally {
       transferCancellations.remove(callbackId);
-      if (connection != null) connection.disconnect();
       if (!success && itemUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         try {
           getContentResolver().delete(itemUri, null, null);
         } catch (Exception ignored) {
-          // Временная запись могла не создаться.
+          // Не удалось убрать незавершённый файл.
         }
       }
+      if (!success && preQTarget != null && preQTarget.exists()) {
+        try {
+          //noinspection ResultOfMethodCallIgnored
+          preQTarget.delete();
+        } catch (Exception ignored) {
+          // Не удалось убрать незавершённый файл.
+        }
+      }
+      if (connection != null) connection.disconnect();
     }
   }
 

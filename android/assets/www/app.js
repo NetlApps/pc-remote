@@ -136,7 +136,7 @@
     confirmOpen: false,
     appVisible: true,
     pollTimer: null,
-    currentVersion: '1.1.4',
+    currentVersion: '1.1.7',
     currentVersionCode: 0,
     shotOpen: false,
     shotBusy: false,
@@ -2139,7 +2139,7 @@
         mime: result.mime || 'application/octet-stream',
       };
       vibrate(26);
-      showToast('Файл скачан на телефон');
+      showToast(result.location ? ('Файл скачан: ' + result.location) : 'Файл скачан на телефон');
     } catch (error) {
       state.files.transfer = null;
       const cancelled = /отменено/i.test(error.message || '');
@@ -2158,7 +2158,12 @@
     const transfer = state.files.transfer;
     if (!transfer) return;
     transfer.sent = Math.max(0, Number(sent) || 0);
-    transfer.total = Number(total) || 0;
+    const reported = Number(total);
+    if (Number.isFinite(reported) && reported > 0) {
+      transfer.total = reported;
+    } else if (!(transfer.total > 0)) {
+      transfer.total = 0;
+    }
     renderFilesProgress();
   }
 
@@ -3200,7 +3205,7 @@
     renderShutdownTimer();
 
     try {
-      state.currentVersion = Bridge.getVersion() || '1.1.6';
+      state.currentVersion = Bridge.getVersion() || '1.1.7';
       state.currentVersionCode = Number(Bridge.getVersionCode() || 0) || 0;
       els.appVersion.textContent = state.currentVersion;
     } catch (error) {

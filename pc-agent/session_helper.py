@@ -34,7 +34,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-APP_VERSION = "1.1.6"
+APP_VERSION = "1.1.7"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_PATH = os.path.join(BASE_DIR, "session_helper.log")
@@ -1619,6 +1619,12 @@ class SessionHandler(BaseHTTPRequestHandler):
         folder = resolve_path(folder_value)
         if not os.path.isdir(folder):
             raise ValueError("Папка для сохранения не найдена")
+        content_type = (self.headers.get("Content-Type") or "").lower()
+        if content_type.startswith("multipart/"):
+            raise ValueError("Этот формат загрузки не поддерживается")
+        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+        if transfer_encoding and transfer_encoding != "identity":
+            raise ValueError("Chunked-загрузка не поддерживается")
         length_header = self.headers.get("Content-Length")
         if length_header is None:
             raise ValueError("Не указан размер файла")
@@ -1628,7 +1634,11 @@ class SessionHandler(BaseHTTPRequestHandler):
             raise ValueError("Неверный размер файла") from error
         if length < 0 or length > MAX_UPLOAD_BYTES:
             raise ValueError("Файл слишком большой")
-        name = safe_filename(name_value)
+        raw_name = str(name_value or "").strip()
+        name = safe_filename(raw_name)
+        if (not raw_name) or (not name) or (name == "file"):
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            name = f"upload-{stamp}-{uuid.uuid4().hex[:6]}.bin"
         try:
             free = shutil.disk_usage(folder).free
         except OSError:
@@ -1637,7 +1647,7 @@ class SessionHandler(BaseHTTPRequestHandler):
             raise ValueError("На диске ПК недостаточно места")
         target = unique_file_path(folder, name)
         temp = os.path.join(folder, ".pcremote-upload-" + uuid.uuid4().hex + ".part")
-        log.info("Загрузка файла: %s (%s байт) в %s", name, length, folder)
+        log.info("Загружаем файл: %s (%s байт) в %s", os.path.basename(target), length, folder)
         try:
             with open(temp, "wb") as handle:
                 remaining = length
