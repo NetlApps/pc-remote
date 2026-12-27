@@ -22,11 +22,13 @@ import logging
 import logging.handlers
 import mimetypes
 import os
+import queue
 import re
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -34,7 +36,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-APP_VERSION = "1.1.8"
+APP_VERSION = "1.1.9"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_PATH = os.path.join(BASE_DIR, "session_helper.log")
@@ -348,10 +350,256 @@ def send_hotkey(combo):
     return True, "Горячие клавиши отправлены"
 
 
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x01000
+KEYEVENTF_UNICODE = 0x0004
+INPUT_KEYBOARD = 1
+ULONG_PTR = ctypes.c_size_t
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("u", _INPUT_UNION)]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+INPUT_LOCK = threading.Lock()
+BUTTON_FLAGS = {
+    "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+}
+
+if user32:
+    try:
+        user32.mouse_event.argtypes = [
+            ctypes.c_ulong,
+            ctypes.c_long,
+            ctypes.c_long,
+            ctypes.c_ulong,
+            ctypes.c_void_p,
+        ]
+        user32.mouse_event.restype = None
+        user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+        user32.SetCursorPos.restype = ctypes.c_bool
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
+        user32.GetCursorPos.restype = ctypes.c_bool
+        user32.SendInput.argtypes = [
+            ctypes.c_uint,
+            ctypes.POINTER(_INPUT),
+            ctypes.c_int,
+        ]
+        user32.SendInput.restype = ctypes.c_uint
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _clamp_coord(value):
+    try:
+        return max(0.0, min(1.0, float(value)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _mouse_event(flags, dx=0, dy=0, data=0):
+    if not user32:
+        return
+    user32.mouse_event(
+        int(flags), int(dx), int(dy), ctypes.c_ulong(int(data) & 0xFFFFFFFF), None
+    )
+
+
+def move_cursor_norm(x, y):
+    if not user32:
+        return False
+    nx = _clamp_coord(x)
+    ny = _clamp_coord(y)
+    if nx is None or ny is None:
+        return False
+    vx, vy, vw, vh = capture_rect()
+    if vw <= 0 or vh <= 0:
+        return False
+    px = int(vx + round(nx * (vw - 1)))
+    py = int(vy + round(ny * (vh - 1)))
+    try:
+        return bool(user32.SetCursorPos(px, py))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def mouse_click(button="left", count=1):
+    spec = BUTTON_FLAGS.get(str(button or "left").lower())
+    if not spec:
+        return False, "Неизвестная кнопка мыши"
+    try:
+        clicks = int(count or 1)
+    except (TypeError, ValueError):
+        clicks = 1
+    clicks = 2 if clicks >= 2 else 1
+    for index in range(clicks):
+        _mouse_event(spec[0])
+        time.sleep(0.03)
+        _mouse_event(spec[1])
+        if index + 1 < clicks:
+            time.sleep(0.07)
+    return True, ""
+
+
+def mouse_button(button, down):
+    spec = BUTTON_FLAGS.get(str(button or "left").lower())
+    if not spec:
+        return False, "Неизвестная кнопка мыши"
+    _mouse_event(spec[0] if down else spec[1])
+    return True, ""
+
+
+def mouse_scroll(delta=0, hdelta=0):
+    if not user32:
+        return False, "Только для Windows"
+    try:
+        vertical = int(delta or 0)
+    except (TypeError, ValueError):
+        vertical = 0
+    try:
+        horizontal = int(hdelta or 0)
+    except (TypeError, ValueError):
+        horizontal = 0
+    vertical = max(-2400, min(2400, vertical))
+    horizontal = max(-2400, min(2400, horizontal))
+    if vertical:
+        _mouse_event(MOUSEEVENTF_WHEEL, 0, 0, vertical)
+    if horizontal:
+        # Windows HWHEEL положителен при прокрутке вправо.
+        _mouse_event(MOUSEEVENTF_HWHEEL, 0, 0, horizontal)
+    return True, ""
+
+
+def send_unicode_text(text):
+    if not user32:
+        return False, "Только для Windows"
+    value = str(text or "")[:1500]
+    if not value:
+        return True, ""
+    try:
+        units = value.encode("utf-16-le")
+    except UnicodeEncodeError:
+        units = value.encode("utf-16-le", "replace")
+    events = []
+    index = 0
+    while index + 1 < len(units):
+        code = units[index] | (units[index + 1] << 8)
+        index += 2
+        if 0xD800 <= code <= 0xDBFF and index + 1 < len(units):
+            low = units[index] | (units[index + 1] << 8)
+            if 0xDC00 <= low <= 0xDFFF:
+                index += 2
+                events.append((code, KEYEVENTF_UNICODE))
+                events.append((low, KEYEVENTF_UNICODE))
+                events.append((low, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+                events.append((code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+                continue
+        events.append((code, KEYEVENTF_UNICODE))
+        events.append((code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+    if not events:
+        return True, ""
+    inputs = (_INPUT * len(events))()
+    for position, (scan, flags) in enumerate(events):
+        inputs[position].type = INPUT_KEYBOARD
+        inputs[position].u.ki = _KEYBDINPUT(0, scan, flags, 0, 0)
+    sent = user32.SendInput(len(events), inputs, ctypes.sizeof(_INPUT))
+    if int(sent) != len(events):
+        return False, "Windows не принял ввод текста (возможно, активно окно администратора)"
+    return True, ""
+
+
+def send_special_key(name):
+    token = str(name or "").strip().lower()
+    if not token:
+        return False, "Пустая клавиша"
+    if token in SPECIAL_KEYS:
+        vk, extended = SPECIAL_KEYS[token]
+        tap_key(vk, extended, 0.03)
+        return True, ""
+    match = re.fullmatch(r"f([1-9]|1[0-9]|2[0-4])", token)
+    if match:
+        tap_key(0x70 + int(match.group(1)) - 1, False, 0.03)
+        return True, ""
+    if token in MODIFIERS:
+        tap_key(MODIFIERS[token], token in ("win", "windows", "meta"), 0.03)
+        return True, ""
+    return False, "Неизвестная клавиша: " + token
+
+
+def input_control(data):
+    if not IS_WINDOWS or not user32:
+        return False, "Только для Windows"
+    action = str(data.get("action") or "").strip().lower()
+    if action == "move":
+        return (True, "") if move_cursor_norm(data.get("x"), data.get("y")) else (False, "Не удалось переместить курсор")
+    if action == "click":
+        if "x" in data and "y" in data:
+            if not move_cursor_norm(data.get("x"), data.get("y")):
+                return False, "Не удалось переместить курсор"
+        with INPUT_LOCK:
+            ok, message = mouse_click(data.get("button"), data.get("count", 1))
+        return ok, message
+    if action in ("down", "up"):
+        if "x" in data and "y" in data:
+            move_cursor_norm(data.get("x"), data.get("y"))
+        with INPUT_LOCK:
+            return mouse_button(data.get("button"), action == "down")
+    if action == "scroll":
+        with INPUT_LOCK:
+            return mouse_scroll(data.get("delta", 0), data.get("hdelta", 0))
+    if action in ("text", "type"):
+        with INPUT_LOCK:
+            return send_unicode_text(data.get("text"))
+    if action == "key":
+        with INPUT_LOCK:
+            return send_special_key(data.get("key"))
+    if action == "combo":
+        with INPUT_LOCK:
+            return send_hotkey(data.get("combo"))
+    return False, "Неизвестное действие ввода"
+
+
 HWND_BROADCAST = 0xFFFF
 WM_SYSCOMMAND = 0x0112
 SC_MONITORPOWER = 0xF170
-MOUSEEVENTF_MOVE = 0x0001
 ES_CONTINUOUS = 0x80000000
 ES_DISPLAY_REQUIRED = 0x00000002
 
@@ -780,6 +1028,354 @@ def capture_screen_png(max_side=3840):
         "dimensions": f"{tw}x{th}",
         "image": base64.b64encode(data).decode("ascii"),
     }
+
+
+# --------------------------------------------------------------------------
+# Трансляция экрана (GDI → JPEG, MJPEG-поток для режима управления)
+# --------------------------------------------------------------------------
+
+from io import BytesIO
+
+SCREEN_STREAM_LOCK = threading.Lock()
+_PIL_IMAGE = None
+_PIL_CHECKED = False
+
+
+def pillow_image():
+    global _PIL_IMAGE, _PIL_CHECKED
+    if not _PIL_CHECKED:
+        _PIL_CHECKED = True
+        try:
+            from PIL import Image as _Image
+            _PIL_IMAGE = _Image
+        except Exception:  # noqa: BLE001
+            _PIL_IMAGE = None
+    return _PIL_IMAGE
+
+
+def ensure_dpi_aware():
+    if not IS_WINDOWS:
+        return
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def screen_rect():
+    """Виртуальный рабочий стол в физических пикселях: (x, y, width, height)."""
+    if not IS_WINDOWS:
+        return (0, 0, 0, 0)
+    try:
+        u32 = ctypes.windll.user32
+        vx = int(u32.GetSystemMetrics(76))
+        vy = int(u32.GetSystemMetrics(77))
+        vw = int(u32.GetSystemMetrics(78))
+        vh = int(u32.GetSystemMetrics(79))
+        if vw <= 0 or vh <= 0:
+            vx, vy = 0, 0
+            vw = int(u32.GetSystemMetrics(0))
+            vh = int(u32.GetSystemMetrics(1))
+        return (vx, vy, vw, vh)
+    except Exception:  # noqa: BLE001
+        return (0, 0, 0, 0)
+
+
+class ScreenGrabber:
+    """Один раз создаёт GDI-ресурсы и быстро снимает кадр через BitBlt."""
+
+    def __init__(self, vx, vy, vw, vh):
+        self.vx = int(vx)
+        self.vy = int(vy)
+        self.vw = int(vw)
+        self.vh = int(vh)
+        self.user32 = ctypes.windll.user32
+        self.gdi32 = ctypes.windll.gdi32
+        self.user32.GetDC.restype = ctypes.c_void_p
+        self.user32.GetDC.argtypes = [ctypes.c_void_p]
+        self.user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+        self.gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+        self.gdi32.CreateCompatibleBitmap.restype = ctypes.c_void_p
+        self.gdi32.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        self.gdi32.SelectObject.restype = ctypes.c_void_p
+        self.gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.gdi32.BitBlt.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        self.gdi32.GetDIBits.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(BITMAPINFO),
+            ctypes.c_uint,
+        ]
+        self.gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+        self.gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+
+        self.src_dc = self.user32.GetDC(0)
+        self.mem_dc = self.gdi32.CreateCompatibleDC(self.src_dc)
+        self.bmp = self.gdi32.CreateCompatibleBitmap(self.src_dc, self.vw, self.vh)
+        self.old_bmp = self.gdi32.SelectObject(self.mem_dc, self.bmp)
+        self.info = BITMAPINFO()
+        self.info.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        self.info.bmiHeader.biWidth = self.vw
+        self.info.bmiHeader.biHeight = -self.vh
+        self.info.bmiHeader.biPlanes = 1
+        self.info.bmiHeader.biBitCount = 32
+        self.info.bmiHeader.biCompression = 0
+        self.buffer = ctypes.create_string_buffer(self.vw * self.vh * 4)
+
+    def grab(self):
+        if not self.mem_dc or not self.bmp:
+            return None
+        try:
+            ok = self.gdi32.BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                self.vw,
+                self.vh,
+                self.src_dc,
+                self.vx,
+                self.vy,
+                0x00CC0020,
+            )
+            if not ok:
+                return None
+            self.gdi32.SelectObject(self.mem_dc, self.old_bmp)
+            copied = self.gdi32.GetDIBits(
+                self.mem_dc,
+                self.bmp,
+                0,
+                self.vh,
+                self.buffer,
+                ctypes.byref(self.info),
+                0,
+            )
+            self.gdi32.SelectObject(self.mem_dc, self.bmp)
+            if not copied:
+                return None
+            return self.buffer.raw
+        except Exception:  # noqa: BLE001
+            return None
+
+    def close(self):
+        try:
+            if self.mem_dc and self.old_bmp:
+                self.gdi32.SelectObject(self.mem_dc, self.old_bmp)
+            if self.bmp:
+                self.gdi32.DeleteObject(self.bmp)
+            if self.mem_dc:
+                self.gdi32.DeleteDC(self.mem_dc)
+            if self.src_dc:
+                self.user32.ReleaseDC(0, self.src_dc)
+        except Exception:  # noqa: BLE001
+            pass
+        self.src_dc = None
+        self.mem_dc = None
+        self.bmp = None
+
+
+def encode_screen_jpeg(grabber, max_side=1280, quality=58):
+    Image = pillow_image()
+    if Image is None:
+        return None, 0, 0
+    bgra = grabber.grab()
+    if not bgra:
+        return None, 0, 0
+    try:
+        image = Image.frombuffer(
+            "RGB", (grabber.vw, grabber.vh), bgra, "raw", "BGRX", 0, 1
+        )
+        tw, th = grabber.vw, grabber.vh
+        longest = max(tw, th)
+        if longest > max_side:
+            scale = float(max_side) / float(longest)
+            tw = max(1, int(round(tw * scale)))
+            th = max(1, int(round(th * scale)))
+            resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
+            image = image.resize((tw, th), resample)
+        output = BytesIO()
+        image.save(
+            output,
+            format="JPEG",
+            quality=int(quality),
+            subsampling=2,
+            optimize=False,
+        )
+        return output.getvalue(), tw, th
+    except Exception:  # noqa: BLE001
+        log.exception("Не удалось закодировать кадр экрана")
+        return None, 0, 0
+
+
+def capture_rect():
+    """Основной монитор: (x, y, width, height)."""
+    if not IS_WINDOWS:
+        return (0, 0, 0, 0)
+    try:
+        u32 = ctypes.windll.user32
+        w = int(u32.GetSystemMetrics(0))
+        h = int(u32.GetSystemMetrics(1))
+        if w > 0 and h > 0:
+            return (0, 0, w, h)
+    except Exception:  # noqa: BLE001
+        pass
+    return screen_rect()
+
+
+_FFMPEG_LOCK = threading.Lock()
+_FFMPEG_STATE = {"checked": False, "path": ""}
+
+
+def find_ffmpeg():
+    """Ищет ffmpeg (нужен для быстрой трансляции через Desktop Duplication)."""
+    with _FFMPEG_LOCK:
+        if _FFMPEG_STATE["checked"]:
+            return _FFMPEG_STATE["path"]
+        _FFMPEG_STATE["checked"] = True
+        if str(os.environ.get("PCREMOTE_STREAM_BACKEND") or "").strip().lower() in (
+            "gdi",
+            "gdi_only",
+        ):
+            return ""
+        candidates = []
+        for raw in (
+            CONFIG.get("ffmpeg_path"),
+            os.environ.get("PCREMOTE_FFMPEG"),
+        ):
+            value = str(raw or "").strip()
+            if value:
+                candidates.append(os.path.expandvars(os.path.expanduser(value)))
+        try:
+            import imageio_ffmpeg  # type: ignore
+
+            candidates.append(imageio_ffmpeg.get_ffmpeg_exe())
+        except Exception:  # noqa: BLE001
+            pass
+        which = shutil.which("ffmpeg")
+        if which:
+            candidates.append(which)
+        for candidate in candidates:
+            try:
+                if candidate and os.path.isfile(candidate):
+                    _FFMPEG_STATE["path"] = candidate
+                    return candidate
+            except OSError:
+                continue
+        return ""
+
+
+def screen_target_size(width, height, max_side):
+    longest = max(int(width), int(height), 1)
+    scale = min(1.0, float(max_side) / float(longest))
+    tw = max(2, int(round(width * scale)))
+    th = max(2, int(round(height * scale)))
+    if tw % 2:
+        tw -= 1
+    if th % 2:
+        th -= 1
+    return max(2, tw), max(2, th)
+
+
+def screen_stream_info():
+    vx, vy, vw, vh = capture_rect()
+    ffmpeg = find_ffmpeg()
+    pillow_ok = pillow_image() is not None
+    backend = "dda" if ffmpeg else ("gdi" if pillow_ok else "none")
+    return {
+        "ok": True,
+        "x": vx,
+        "y": vy,
+        "width": vw,
+        "height": vh,
+        "fps": 40,
+        "backend": backend,
+        "ffmpeg": bool(ffmpeg),
+        "jpeg": pillow_ok,
+        "available": bool(IS_WINDOWS and (ffmpeg or pillow_ok)),
+    }
+
+
+def mjpeg_frame_reader(pipe, frames):
+    """Читает JPEG-кадры из image2pipe ffmpeg и складывает в очередь."""
+    buffer = bytearray()
+    try:
+        while True:
+            chunk = pipe.read(65536)
+            if not chunk:
+                break
+            buffer.extend(chunk)
+            while True:
+                start = buffer.find(b"\xff\xd8")
+                if start < 0:
+                    if len(buffer) > 2:
+                        del buffer[:-2]
+                    break
+                if start:
+                    del buffer[:start]
+                end = buffer.find(b"\xff\xd9", 2)
+                if end < 0:
+                    if len(buffer) > 8 * 1024 * 1024:
+                        del buffer[:]
+                    break
+                frame = bytes(buffer[: end + 2])
+                del buffer[: end + 2]
+                try:
+                    frames.put(frame, timeout=1.0)
+                except queue.Full:
+                    # Получатель не успевает читать: пропускаем кадр, чтобы не копить задержку.
+                    pass
+    except Exception as error:  # noqa: BLE001
+        try:
+            frames.put(error, timeout=0.2)
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        try:
+            frames.put(None, timeout=0.2)
+        except queue.Full:
+            try:
+                frames.get_nowait()
+                frames.put_nowait(None)
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def stop_process(process):
+    if process is None:
+        return
+    try:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # --------------------------------------------------------------------------
@@ -1938,6 +2534,267 @@ class SessionHandler(BaseHTTPRequestHandler):
         except OSError as error:
             log.warning("Не удалось отдать файл %s: %s", path, error)
 
+    def begin_mjpeg(self, tw, th, rect, backend, fps):
+        self.close_connection = True
+        try:
+            self.connection.settimeout(8.0)
+        except Exception:  # noqa: BLE001
+            pass
+        self.send_response(200)
+        self.send_header(
+            "Content-Type", "multipart/x-mixed-replace; boundary=pcremoteframe"
+        )
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Frame-Width", str(tw))
+        self.send_header("X-Frame-Height", str(th))
+        self.send_header("X-Screen-X", str(rect[0]))
+        self.send_header("X-Screen-Y", str(rect[1]))
+        self.send_header("X-Screen-Width", str(rect[2]))
+        self.send_header("X-Screen-Height", str(rect[3]))
+        self.send_header("X-Capture-Backend", backend)
+        self.send_header("X-Target-FPS", str(fps))
+        self.end_headers()
+
+    def write_mjpeg_frame(self, jpeg):
+        head = (
+            "--pcremoteframe\r\n"
+            "Content-Type: image/jpeg\r\n"
+            "Content-Length: {0}\r\n\r\n".format(len(jpeg))
+        ).encode("ascii")
+        self.wfile.write(head)
+        self.wfile.write(jpeg)
+        self.wfile.write(b"\r\n")
+        self.wfile.flush()
+
+    def stream_via_dda(self, ffmpeg, rect, fps, max_side, quality):
+        """Быстрый поток 40+ FPS: ffmpeg ddagrab (Desktop Duplication) -> JPEG."""
+        tw, th = screen_target_size(rect[2], rect[3], max_side)
+        qscale = max(2, min(20, int(round((100 - quality) / 5.0))))
+        capture_rate = max(60, min(120, fps))
+        command = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "ddagrab=output_idx=0:framerate={0}".format(capture_rate),
+            "-vf",
+            "hwdownload,format=bgra,scale={0}:{1}:flags=fast_bilinear,fps={2}".format(
+                tw, th, fps
+            ),
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            str(qscale),
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ]
+        process = None
+        error_file = None
+        started = False
+        frames = queue.Queue(maxsize=8)
+        try:
+            error_file = tempfile.TemporaryFile()
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=error_file,
+                bufsize=0,
+                creationflags=CREATE_NO_WINDOW if IS_WINDOWS else 0,
+            )
+            threading.Thread(
+                target=mjpeg_frame_reader,
+                args=(process.stdout, frames),
+                daemon=True,
+                name="pcremote-mjpeg-reader",
+            ).start()
+
+            first = None
+            deadline = time.time() + 12.0
+            while first is None:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    break
+                try:
+                    item = frames.get(timeout=min(0.5, remaining))
+                except queue.Empty:
+                    if process.poll() is not None:
+                        break
+                    continue
+                if isinstance(item, bytes):
+                    first = item
+                    break
+                if isinstance(item, Exception):
+                    raise RuntimeError("ffmpeg: " + str(item))
+                break
+            if not first:
+                error_file.seek(0)
+                details = error_file.read(1500).decode("utf-8", "replace").strip()
+                log.warning("ddagrab не запустился, перехожу на GDI: %s", details[:500])
+                return False
+
+            self.begin_mjpeg(tw, th, rect, "dda", fps)
+            started = True
+            self.write_mjpeg_frame(first)
+            log.info(
+                "Трансляция DDA: %sx%s -> %sx%s, fps=%s, q:v=%s",
+                rect[2],
+                rect[3],
+                tw,
+                th,
+                fps,
+                qscale,
+            )
+            while True:
+                try:
+                    item = frames.get(timeout=6.0)
+                except queue.Empty:
+                    log.warning("ffmpeg перестал отдавать кадры")
+                    break
+                if not isinstance(item, bytes):
+                    if isinstance(item, Exception):
+                        log.warning("Ошибка чтения кадров ffmpeg: %s", item)
+                    break
+                self.write_mjpeg_frame(item)
+            return True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError) as error:
+            if started:
+                log.info("Трансляция DDA остановлена клиентом: %s", error)
+            return started
+        except OSError as error:
+            if started:
+                log.info("Трансляция DDA остановлена: %s", error)
+                return True
+            log.warning("Не удалось запустить DDA-трансляцию: %s", error)
+            return False
+        except Exception as error:  # noqa: BLE001
+            if started:
+                log.info("Трансляция DDA завершена: %s", error)
+                return True
+            log.warning("Ошибка DDA-трансляции: %s", error)
+            return False
+        finally:
+            stop_process(process)
+            if process is not None:
+                try:
+                    if process.stdout is not None:
+                        process.stdout.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if error_file is not None:
+                try:
+                    error_file.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def stream_via_gdi(self, rect, fps, max_side, quality):
+        if pillow_image() is None:
+            self.send_json(
+                503,
+                {
+                    "ok": False,
+                    "error": "Для трансляции экрана нужен ffmpeg (imageio-ffmpeg) или Pillow (pip install Pillow)",
+                },
+            )
+            return
+        grabber = None
+        started = False
+        try:
+            grabber = ScreenGrabber(*rect)
+            frame, tw, th = encode_screen_jpeg(grabber, max_side, quality)
+            if not frame:
+                raise RuntimeError("Не удалось получить кадр экрана")
+            self.begin_mjpeg(tw, th, rect, "gdi", fps)
+            started = True
+            self.write_mjpeg_frame(frame)
+            log.info(
+                "Трансляция GDI: %sx%s -> %sx%s, fps=%s, quality=%s",
+                rect[2],
+                rect[3],
+                tw,
+                th,
+                fps,
+                quality,
+            )
+            interval = 1.0 / float(fps)
+            next_frame = time.perf_counter() + interval
+            while True:
+                delay = next_frame - time.perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
+                else:
+                    next_frame = time.perf_counter()
+                next_frame += interval
+                frame, _tw, _th = encode_screen_jpeg(grabber, max_side, quality)
+                if not frame:
+                    time.sleep(0.02)
+                    continue
+                self.write_mjpeg_frame(frame)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            log.info("Трансляция GDI остановлена клиентом")
+        except OSError as error:
+            if started:
+                log.info("Трансляция GDI остановлена: %s", error)
+            else:
+                log.warning("Не удалось запустить GDI-трансляцию: %s", error)
+                try:
+                    self.send_json(500, {"ok": False, "error": str(error)})
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as error:  # noqa: BLE001
+            log.warning("Ошибка GDI-трансляции: %s", error)
+            if not started:
+                try:
+                    self.send_json(500, {"ok": False, "error": str(error)})
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            if grabber is not None:
+                grabber.close()
+
+    def stream_screen(self, query):
+        if not IS_WINDOWS:
+            self.send_json(501, {"ok": False, "error": "Только для Windows"})
+            return
+        try:
+            fps = int(float((query.get("fps") or ["40"])[0]))
+        except (TypeError, ValueError):
+            fps = 40
+        try:
+            max_side = int(float((query.get("max") or ["1024"])[0]))
+        except (TypeError, ValueError):
+            max_side = 1024
+        try:
+            quality = int(float((query.get("quality") or ["58"])[0]))
+        except (TypeError, ValueError):
+            quality = 58
+        fps = max(10, min(60, fps))
+        max_side = max(640, min(1920, max_side))
+        quality = max(30, min(85, quality))
+
+        if not SCREEN_STREAM_LOCK.acquire(timeout=3.0):
+            self.send_json(409, {"ok": False, "error": "Поток экрана уже открыт"})
+            return
+        try:
+            ensure_dpi_aware()
+            rect = capture_rect()
+            if rect[2] <= 0 or rect[3] <= 0:
+                self.send_json(500, {"ok": False, "error": "Не удалось определить размер экрана"})
+                return
+            ffmpeg = find_ffmpeg()
+            if ffmpeg and self.stream_via_dda(ffmpeg, rect, fps, max_side, quality):
+                return
+            self.stream_via_gdi(rect, fps, max_side, quality)
+        finally:
+            SCREEN_STREAM_LOCK.release()
+
     def receive_upload(self, folder_value, name_value):
         folder = resolve_path(folder_value)
         if not os.path.isdir(folder):
@@ -2028,6 +2885,23 @@ class SessionHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            if path == "/screen/info" and method == "GET":
+                self.send_json(200, screen_stream_info())
+                return
+
+            if path == "/screen/stream" and method == "GET":
+                self.stream_screen(query)
+                return
+
+            if path == "/input" and method == "POST":
+                data = self.read_json()
+                ok, message = input_control(data)
+                self.send_json(
+                    200 if ok else 400,
+                    {"ok": ok, "message": message, "error": None if ok else message},
+                )
+                return
+
             if path == "/files" and method == "GET":
                 folder = (query.get("path") or [""])[0]
                 self.send_json(200, list_directory(folder))

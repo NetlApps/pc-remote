@@ -109,6 +109,7 @@ public class MainActivity extends Activity {
     settings.setAllowContentAccess(true);
     settings.setAllowFileAccessFromFileURLs(true);
     settings.setAllowUniversalAccessFromFileURLs(true);
+    settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
     settings.setBuiltInZoomControls(false);
     settings.setDisplayZoomControls(false);
     settings.setSupportZoom(false);

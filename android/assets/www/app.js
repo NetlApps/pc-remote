@@ -136,11 +136,40 @@
     confirmOpen: false,
     appVisible: true,
     pollTimer: null,
-    currentVersion: '1.1.8',
+    currentVersion: '1.1.9',
     currentVersionCode: 0,
     shotOpen: false,
     shotBusy: false,
     shotData: null,
+    remote: {
+      open: false,
+      starting: false,
+      streaming: false,
+      firstFrameShown: false,
+      streamToken: 0,
+      streamAbort: null,
+      reconnectTimer: null,
+      latestFrame: null,
+      decodeWake: null,
+      frameWidth: 0,
+      frameHeight: 0,
+      backend: '',
+      received: 0,
+      drawn: 0,
+      fpsReceived: 0,
+      fpsDrawn: 0,
+      lastReceived: 0,
+      lastDrawn: 0,
+      statsAt: 0,
+      statsTimer: null,
+      streamError: '',
+      lastNorm: null,
+      inputQueue: [],
+      inputBusy: false,
+      inputErrorAt: 0,
+      pointers: new Map(),
+      gesture: null,
+    },
     shutdownChoice: 0,
     shutdown: loadShutdown(),
     monitor: {
@@ -792,7 +821,7 @@
     if (state.online && !ready) {
       els.sessionHint.hidden = false;
       els.sessionHint.textContent =
-        'Помощник сессии не запущен. Громкость, медиа, скриншоты и программы недоступны — переустановите агент на ПК.';
+        'Помощник сессии не запущен. Громкость, медиа, скриншоты, управление ПК и программы недоступны — переустановите агент на ПК.';
     } else {
       els.sessionHint.hidden = true;
     }
@@ -814,6 +843,7 @@
     renderWarp();
     renderUpdate();
     renderMonitor();
+    updateRemoteUi();
   }
 
   function formatUptime(seconds) {
@@ -1386,6 +1416,799 @@
     if (!els.shotRefresh) return;
     els.shotRefresh.disabled = state.shotBusy;
     els.shotMonitorOff.disabled = state.shotBusy || !state.shotData;
+  }
+
+  // ------------------------------------------------------------------
+  // Управление ПК: трансляция экрана, курсор, клавиатура, прокрутка
+  // ------------------------------------------------------------------
+
+  const REMOTE_STREAM_FPS = 40;
+  const REMOTE_STREAM_MAX = 1024;
+  const REMOTE_STREAM_QUALITY = 58;
+  const REMOTE_SCROLL_FACTOR = 6;
+  const REMOTE_ASCII = new TextDecoder('ascii');
+  let remoteCtx = null;
+
+  function remoteSupported() {
+    return Boolean(
+      sessionReady() &&
+        state.info &&
+        versionAtLeast(state.info.agent_version, '1.1.9') &&
+        versionAtLeast(state.info.session && state.info.session.version, '1.1.9')
+    );
+  }
+
+  function remoteStreamUrl() {
+    const config = activeConfig();
+    return (
+      'http://' +
+      config.ip +
+      ':' +
+      (config.port || 8765) +
+      '/screen/stream?fps=' +
+      REMOTE_STREAM_FPS +
+      '&max=' +
+      REMOTE_STREAM_MAX +
+      '&quality=' +
+      REMOTE_STREAM_QUALITY +
+      '&_=' +
+      Date.now()
+    );
+  }
+
+  function renderRemoteHotkeys() {
+    if (!els.remoteHotkeys) return;
+    els.remoteHotkeys.textContent = '';
+    if (!state.hotkeys.length) {
+      const empty = document.createElement('span');
+      empty.className = 'remote-hotkeys-empty';
+      empty.textContent = 'Нет сохранённых сочетаний';
+      els.remoteHotkeys.appendChild(empty);
+      return;
+    }
+    state.hotkeys.forEach((hotkey) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'remote-hotkey-btn';
+      button.dataset.remoteHotkeyId = hotkey.id;
+      const title = document.createElement('strong');
+      title.textContent = hotkey.name;
+      const combo = document.createElement('small');
+      combo.textContent = formatCombo(hotkey.combo);
+      button.appendChild(title);
+      button.appendChild(combo);
+      els.remoteHotkeys.appendChild(button);
+    });
+  }
+
+  function updateRemoteUi() {
+    if (!els.remoteModal) return;
+    const r = state.remote;
+    const live = Boolean(r.open && r.streaming && r.firstFrameShown);
+    const inputDisabled = !live;
+    if (els.remoteLiveDot) {
+      els.remoteLiveDot.classList.toggle('live', live);
+      els.remoteLiveDot.classList.toggle(
+        'error',
+        Boolean(r.open && r.streamError && !r.streaming)
+      );
+    }
+    if (els.remoteStatus) {
+      if (!r.open) {
+        els.remoteStatus.textContent = 'Подключение…';
+      } else if (live) {
+        const dims =
+          r.frameWidth && r.frameHeight ? r.frameWidth + '×' + r.frameHeight + ' · ' : '';
+        els.remoteStatus.textContent =
+          dims + 'поток ' + r.fpsReceived + ' FPS · показ ' + r.fpsDrawn + ' FPS';
+      } else if (r.streamError) {
+        els.remoteStatus.textContent = r.streamError;
+      } else {
+        els.remoteStatus.textContent = r.starting
+          ? 'Подключаюсь к экрану ПК…'
+          : 'Ожидание потока…';
+      }
+    }
+    if (els.remoteLoader) {
+      els.remoteLoader.hidden = live || !r.open;
+      const failed = Boolean(r.open && r.streamError && !r.streaming);
+      els.remoteLoader.classList.toggle('error', failed);
+      if (els.remoteLoaderText) {
+        els.remoteLoaderText.textContent = failed
+          ? r.streamError
+          : 'Запускаю трансляцию экрана…';
+      }
+      if (els.remoteLoaderSub) {
+        els.remoteLoaderSub.textContent = failed
+          ? 'Проверьте, что ПК и агент 1.1.9 доступны'
+          : 'Обычно это занимает меньше секунды';
+      }
+    }
+    if (els.remoteBadge) {
+      els.remoteBadge.hidden = !live;
+      if (live) {
+        els.remoteBadge.textContent = r.fpsDrawn > 0 ? r.fpsDrawn + ' FPS' : 'LIVE';
+      }
+    }
+    [
+      els.remoteLeft,
+      els.remoteRight,
+      els.remoteDouble,
+      els.remoteScrollUp,
+      els.remoteScrollDown,
+      els.remoteSendText,
+    ].forEach((button) => {
+      if (button) button.disabled = inputDisabled;
+    });
+    if (els.remoteText) els.remoteText.disabled = inputDisabled;
+    document
+      .querySelectorAll('#remoteKeys .remote-key, #remoteHotkeys .remote-hotkey-btn')
+      .forEach((button) => {
+        button.disabled = inputDisabled;
+      });
+    if (els.remoteRefresh) els.remoteRefresh.disabled = !r.open || r.starting;
+  }
+
+  function stopRemoteStream() {
+    const r = state.remote;
+    r.streamToken += 1;
+    if (r.reconnectTimer) {
+      clearTimeout(r.reconnectTimer);
+      r.reconnectTimer = null;
+    }
+    if (r.streamAbort) {
+      try {
+        r.streamAbort.abort();
+      } catch (error) {
+        // Поток уже закрыт.
+      }
+      r.streamAbort = null;
+    }
+    r.starting = false;
+    r.streaming = false;
+    r.firstFrameShown = false;
+    r.latestFrame = null;
+    r.streamError = '';
+  }
+
+  function remoteStartStats() {
+    const r = state.remote;
+    if (r.statsTimer) clearInterval(r.statsTimer);
+    r.lastReceived = r.received;
+    r.lastDrawn = r.drawn;
+    r.statsAt = performance.now();
+    r.statsTimer = setInterval(() => {
+      if (!r.open) return;
+      const now = performance.now();
+      const elapsed = Math.max(0.1, (now - r.statsAt) / 1000);
+      r.statsAt = now;
+      const received = r.received;
+      const drawn = r.drawn;
+      r.fpsReceived = Math.max(0, Math.round((received - r.lastReceived) / elapsed));
+      r.fpsDrawn = Math.max(0, Math.round((drawn - r.lastDrawn) / elapsed));
+      r.lastReceived = received;
+      r.lastDrawn = drawn;
+      updateRemoteUi();
+    }, 1000);
+  }
+
+  function remoteStartStream() {
+    const r = state.remote;
+    if (!r.open) return;
+    if (r.streamAbort) {
+      try {
+        r.streamAbort.abort();
+      } catch (error) {
+        // Предыдущий поток уже закрыт.
+      }
+      r.streamAbort = null;
+    }
+    if (r.reconnectTimer) {
+      clearTimeout(r.reconnectTimer);
+      r.reconnectTimer = null;
+    }
+    const token = ++r.streamToken;
+    r.starting = true;
+    r.streaming = false;
+    r.firstFrameShown = false;
+    r.latestFrame = null;
+    r.streamError = '';
+    r.backend = '';
+    r.received = 0;
+    r.drawn = 0;
+    r.fpsReceived = 0;
+    r.fpsDrawn = 0;
+    r.lastReceived = 0;
+    r.lastDrawn = 0;
+    r.statsAt = performance.now();
+    updateRemoteUi();
+    remoteFetchStream(token);
+  }
+
+  async function remoteFetchStream(token) {
+    const r = state.remote;
+    if (!r.open || r.streamToken !== token) return;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    r.streamAbort = controller;
+    let failure = '';
+    let failureStatus = 0;
+    try {
+      const response = await fetch(remoteStreamUrl(), {
+        method: 'GET',
+        headers: { 'X-Auth-Token': activeConfig().token },
+        cache: 'no-store',
+        signal: controller ? controller.signal : undefined,
+      });
+      if (!r.open || r.streamToken !== token) {
+        try {
+          if (response.body && response.body.cancel) response.body.cancel();
+        } catch (error) {
+          // Поток уже не нужен.
+        }
+        return;
+      }
+      if (!response.ok) {
+        let message = 'Поток недоступен (' + response.status + ')';
+        try {
+          const data = await response.json();
+          if (data && data.error) message = data.error;
+        } catch (error) {
+          // Ответ без JSON.
+        }
+        const streamFailure = new Error(message);
+        streamFailure.status = response.status;
+        throw streamFailure;
+      }
+      if (!response.body || typeof response.body.getReader !== 'function') {
+        throw new Error('Этот WebView не умеет принимать видеопоток');
+      }
+      r.backend = response.headers.get('X-Capture-Backend') || '';
+      r.starting = false;
+      r.streaming = true;
+      r.firstFrameShown = false;
+      r.streamError = '';
+      updateRemoteUi();
+      remoteDecodeLoop(token);
+      const reader = response.body.getReader();
+      let buffer = new Uint8Array(0);
+      while (r.open && r.streamToken === token) {
+        const read = await reader.read();
+        if (read.done) break;
+        if (!read.value || !read.value.length) continue;
+        const merged = new Uint8Array(buffer.length + read.value.length);
+        merged.set(buffer, 0);
+        merged.set(read.value, buffer.length);
+        buffer = remoteConsumeFrames(merged, (frame) => {
+          r.latestFrame = frame;
+          r.received += 1;
+          if (r.decodeWake) {
+            const wake = r.decodeWake;
+            r.decodeWake = null;
+            wake();
+          }
+        });
+      }
+      try {
+        await reader.cancel();
+      } catch (error) {
+        // Читатель уже закрыт.
+      }
+      if (!r.open || r.streamToken !== token) return;
+      failure = 'Поток экрана остановлен';
+    } catch (error) {
+      if (!r.open || r.streamToken !== token) return;
+      if (error && error.name === 'AbortError') return;
+      failure = (error && error.message) || 'Не удалось открыть поток экрана';
+      failureStatus = Number(error && error.status) || 0;
+    }
+    if (!r.open || r.streamToken !== token) return;
+    r.starting = false;
+    r.streaming = false;
+    r.firstFrameShown = false;
+    r.streamError = failure || 'Поток экрана остановлен';
+    r.streamAbort = null;
+    updateRemoteUi();
+    const delay = failureStatus === 409 ? 700 : 1200;
+    r.reconnectTimer = setTimeout(() => {
+      r.reconnectTimer = null;
+      if (state.remote.open && state.remote.streamToken === token) remoteStartStream();
+    }, delay);
+  }
+
+  function findHeaderEnd(buffer) {
+    for (let index = 0; index + 3 < buffer.length; index += 1) {
+      if (
+        buffer[index] === 13 &&
+        buffer[index + 1] === 10 &&
+        buffer[index + 2] === 13 &&
+        buffer[index + 3] === 10
+      ) {
+        return index;
+      }
+    }
+    return -1;
+  }
+
+  function remoteConsumeFrames(buffer, onFrame) {
+    let data = buffer;
+    for (;;) {
+      const headerEnd = findHeaderEnd(data);
+      if (headerEnd < 0) {
+        return data.length > 65536 ? data.slice(-4) : data;
+      }
+      const header = REMOTE_ASCII.decode(data.subarray(0, headerEnd));
+      const match = /content-length\s*:\s*(\d+)/i.exec(header);
+      if (!match) {
+        data = data.slice(headerEnd + 4);
+        continue;
+      }
+      const length = Number(match[1]);
+      const frameStart = headerEnd + 4;
+      const frameEnd = frameStart + length;
+      if (!length || length > 8 * 1024 * 1024) {
+        data = data.slice(frameStart);
+        continue;
+      }
+      if (data.length < frameEnd) return data;
+      const frame = data.slice(frameStart, frameEnd);
+      data = data.slice(frameEnd);
+      if (data.length >= 2 && data[0] === 13 && data[1] === 10) {
+        data = data.slice(2);
+      }
+      onFrame(frame);
+    }
+  }
+
+  function remoteDecodeWithImage(blob) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(blob);
+      const image = new Image();
+      image.onload = () => {
+        URL.revokeObjectURL(url);
+        resolve(image);
+      };
+      image.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error('Кадр не декодирован'));
+      };
+      image.src = url;
+    });
+  }
+
+  function remoteDecodeFrame(bytes) {
+    const blob = new Blob([bytes], { type: 'image/jpeg' });
+    if (typeof createImageBitmap === 'function') {
+      return createImageBitmap(blob).catch(() => remoteDecodeWithImage(blob));
+    }
+    return remoteDecodeWithImage(blob);
+  }
+
+  async function remoteDecodeLoop(token) {
+    const r = state.remote;
+    while (r.open && r.streamToken === token) {
+      if (!r.latestFrame) {
+        await new Promise((resolve) => {
+          let finished = false;
+          const finish = () => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(timer);
+            if (r.decodeWake === finish) r.decodeWake = null;
+            resolve();
+          };
+          const timer = setTimeout(finish, 120);
+          r.decodeWake = finish;
+        });
+        continue;
+      }
+      const bytes = r.latestFrame;
+      r.latestFrame = null;
+      let image = null;
+      try {
+        image = await remoteDecodeFrame(bytes);
+      } catch (error) {
+        continue;
+      }
+      if (!r.open || r.streamToken !== token) {
+        if (image && image.close) image.close();
+        break;
+      }
+      remoteDrawFrame(image);
+      if (image && image.close) image.close();
+    }
+  }
+
+  function remoteDrawFrame(image) {
+    const r = state.remote;
+    const width = Number(image.width || image.naturalWidth) || 0;
+    const height = Number(image.height || image.naturalHeight) || 0;
+    if (!width || !height || !els.remoteCanvas) return;
+    const canvas = els.remoteCanvas;
+    if (r.frameWidth !== width || r.frameHeight !== height) {
+      r.frameWidth = width;
+      r.frameHeight = height;
+      canvas.width = width;
+      canvas.height = height;
+      canvas.style.aspectRatio = width + ' / ' + height;
+      remoteCtx = null;
+    }
+    if (!remoteCtx) {
+      remoteCtx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    }
+    if (!remoteCtx) return;
+    try {
+      remoteCtx.drawImage(image, 0, 0, width, height);
+    } catch (error) {
+      return;
+    }
+    r.drawn += 1;
+    if (!r.firstFrameShown) {
+      r.firstFrameShown = true;
+      r.streamError = '';
+      r.fpsReceived = 0;
+      r.fpsDrawn = 0;
+      r.lastReceived = r.received;
+      r.lastDrawn = r.drawn;
+      r.statsAt = performance.now();
+      updateRemoteUi();
+    }
+  }
+
+  function remoteQueueInput(payload) {
+    const r = state.remote;
+    if (!r.open) return;
+    if (payload.action === 'move') {
+      for (let index = r.inputQueue.length - 1; index >= 0; index -= 1) {
+        if (r.inputQueue[index].action === 'move') r.inputQueue.splice(index, 1);
+      }
+    }
+    r.inputQueue.push(payload);
+    while (r.inputQueue.length > 80) {
+      const moveIndex = r.inputQueue.findIndex((item) => item.action === 'move');
+      if (moveIndex >= 0) r.inputQueue.splice(moveIndex, 1);
+      else break;
+    }
+    if (r.inputQueue.length > 80) {
+      r.inputQueue.splice(0, r.inputQueue.length - 80);
+    }
+    remoteDrainInputQueue();
+  }
+
+  async function remoteDrainInputQueue() {
+    const r = state.remote;
+    if (r.inputBusy) return;
+    r.inputBusy = true;
+    try {
+      while (r.inputQueue.length && r.open) {
+        const payload = r.inputQueue.shift();
+        try {
+          const data = await apiRequest(activeConfig(), '/input', 'POST', payload, 5000);
+          if (data && data.ok === false && payload.action !== 'move') {
+            if (Date.now() - r.inputErrorAt > 1500) {
+              r.inputErrorAt = Date.now();
+              showToast(data.error || 'Команда ввода не выполнена', 'error', 2600);
+            }
+          }
+        } catch (error) {
+          if (payload.action !== 'move' && Date.now() - r.inputErrorAt > 1800) {
+            r.inputErrorAt = Date.now();
+            showToast(error.message || 'Нет связи с ПК', 'error', 2600);
+          }
+        }
+      }
+    } finally {
+      r.inputBusy = false;
+      if (r.inputQueue.length && r.open) remoteDrainInputQueue();
+    }
+  }
+
+  function remoteNormFromClient(clientX, clientY) {
+    if (!els.remoteCanvas) return null;
+    const rect = els.remoteCanvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const nx = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    const ny = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+    return {
+      x: Math.round(nx * 10000) / 10000,
+      y: Math.round(ny * 10000) / 10000,
+      nx,
+      ny,
+    };
+  }
+
+  function remoteSetLastPointer(point, showMarker) {
+    if (!point) return;
+    const r = state.remote;
+    r.lastNorm = { x: point.x, y: point.y, nx: point.nx, ny: point.ny };
+    if (els.remoteCursor) {
+      els.remoteCursor.style.left = (point.nx * 100).toFixed(3) + '%';
+      els.remoteCursor.style.top = (point.ny * 100).toFixed(3) + '%';
+      els.remoteCursor.hidden = !showMarker;
+    }
+  }
+
+  function remoteSendClick(button, count) {
+    const r = state.remote;
+    if (!r.open || !r.streaming || !r.firstFrameShown) return;
+    let point = r.lastNorm;
+    if (!point) {
+      point = { x: 0.5, y: 0.5, nx: 0.5, ny: 0.5 };
+      remoteSetLastPointer(point, true);
+    }
+    remoteQueueInput({
+      action: 'click',
+      x: point.x,
+      y: point.y,
+      button: button || 'left',
+      count: count || 1,
+    });
+    vibrate(8);
+  }
+
+  function remoteSendScroll(delta, hdelta) {
+    const r = state.remote;
+    if (!r.open || !r.streaming || !r.firstFrameShown) return;
+    remoteQueueInput({
+      action: 'scroll',
+      delta: Math.max(-900, Math.min(900, Math.round(Number(delta) || 0))),
+      hdelta: Math.max(-600, Math.min(600, Math.round(Number(hdelta) || 0))),
+    });
+    vibrate(5);
+  }
+
+  function remoteSendKey(key) {
+    const r = state.remote;
+    if (!r.open || !r.streaming || !r.firstFrameShown) return;
+    remoteQueueInput({ action: 'key', key: String(key || '') });
+    vibrate(6);
+  }
+
+  function remoteSendTextFromInput() {
+    if (!els.remoteText) return;
+    const r = state.remote;
+    if (!r.open || !r.streaming || !r.firstFrameShown) return;
+    const value = els.remoteText.value;
+    if (!value) {
+      els.remoteText.focus();
+      return;
+    }
+    remoteQueueInput({ action: 'text', text: value });
+    els.remoteText.value = '';
+    vibrate(8);
+    els.remoteText.focus();
+  }
+
+  function remoteSendCombo(combo) {
+    const r = state.remote;
+    if (!r.open || !r.streaming || !r.firstFrameShown) return;
+    remoteQueueInput({ action: 'combo', combo });
+    vibrate(10);
+  }
+
+  function remoteCentroid() {
+    const points = Array.from(state.remote.pointers.values());
+    if (!points.length) return { x: 0, y: 0 };
+    let x = 0;
+    let y = 0;
+    points.forEach((point) => {
+      x += point.x;
+      y += point.y;
+    });
+    return { x: x / points.length, y: y / points.length };
+  }
+
+  function onRemotePointerDown(event) {
+    const r = state.remote;
+    if (!r.open || !r.streaming || !r.firstFrameShown) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    event.preventDefault();
+    try {
+      els.remoteCanvas.setPointerCapture(event.pointerId);
+    } catch (error) {
+      // Захват не критичен.
+    }
+    r.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (r.pointers.size === 1) {
+      r.gesture = {
+        mode: 'tap',
+        id: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        moved: false,
+        startedAt: Date.now(),
+        lastMoveSent: 0,
+      };
+    } else if (r.pointers.size === 2) {
+      r.gesture = {
+        mode: 'scroll',
+        accumX: 0,
+        accumY: 0,
+        centroid: remoteCentroid(),
+      };
+    } else {
+      r.gesture = { mode: 'suppress' };
+    }
+  }
+
+  function onRemotePointerMove(event) {
+    const r = state.remote;
+    const stored = r.pointers.get(event.pointerId);
+    if (!stored) return;
+    event.preventDefault();
+    stored.x = event.clientX;
+    stored.y = event.clientY;
+    const gesture = r.gesture;
+    if (!gesture) return;
+    if (gesture.mode === 'scroll' && r.pointers.size >= 2) {
+      const centroid = remoteCentroid();
+      const dx = centroid.x - gesture.centroid.x;
+      const dy = centroid.y - gesture.centroid.y;
+      gesture.centroid = centroid;
+      gesture.accumX += dx;
+      gesture.accumY += dy;
+      const rawDelta = Math.round(gesture.accumY * REMOTE_SCROLL_FACTOR);
+      const rawHdelta = Math.round(gesture.accumX * REMOTE_SCROLL_FACTOR);
+      if (Math.abs(rawDelta) >= 30 || Math.abs(rawHdelta) >= 30) {
+        const delta = Math.max(-720, Math.min(720, rawDelta));
+        const hdelta = Math.max(-480, Math.min(480, rawHdelta));
+        gesture.accumY -= delta / REMOTE_SCROLL_FACTOR;
+        gesture.accumX -= hdelta / REMOTE_SCROLL_FACTOR;
+        remoteQueueInput({ action: 'scroll', delta, hdelta });
+      }
+      return;
+    }
+    if (gesture.mode === 'tap' && gesture.id === event.pointerId) {
+      const dx = event.clientX - gesture.startX;
+      const dy = event.clientY - gesture.startY;
+      if (!gesture.moved && Math.hypot(dx, dy) > 9) gesture.moved = true;
+      if (gesture.moved) {
+        const now = Date.now();
+        if (now - gesture.lastMoveSent > 28) {
+          gesture.lastMoveSent = now;
+          const point = remoteNormFromClient(event.clientX, event.clientY);
+          if (point) {
+            remoteSetLastPointer(point, true);
+            remoteQueueInput({ action: 'move', x: point.x, y: point.y });
+          }
+        }
+      }
+    }
+  }
+
+  function onRemotePointerEnd(event, cancelled) {
+    const r = state.remote;
+    if (!r.pointers.delete(event.pointerId)) return;
+    try {
+      els.remoteCanvas.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // Захват уже снят.
+    }
+    const gesture = r.gesture;
+    if (!gesture) return;
+    if (gesture.mode === 'scroll' || gesture.mode === 'suppress') {
+      if (r.pointers.size === 0) {
+        r.gesture = null;
+      } else if (r.pointers.size === 1) {
+        r.gesture = { mode: 'suppress' };
+      }
+      return;
+    }
+    if (gesture.mode === 'tap' && gesture.id === event.pointerId) {
+      r.gesture = r.pointers.size > 0 ? { mode: 'suppress' } : null;
+      if (!cancelled && !gesture.moved && r.pointers.size === 0) {
+        const point =
+          remoteNormFromClient(event.clientX, event.clientY) ||
+          remoteNormFromClient(gesture.startX, gesture.startY);
+        if (point) {
+          remoteSetLastPointer(point, true);
+          remoteQueueInput({
+            action: 'click',
+            x: point.x,
+            y: point.y,
+            button: 'left',
+            count: 1,
+          });
+          vibrate(8);
+        }
+      } else if (!cancelled && gesture.moved && r.pointers.size === 0) {
+        const point = remoteNormFromClient(event.clientX, event.clientY);
+        if (point) {
+          remoteSetLastPointer(point, true);
+          remoteQueueInput({ action: 'move', x: point.x, y: point.y });
+        }
+      }
+    }
+  }
+
+  function onRemoteWheel(event) {
+    const r = state.remote;
+    if (!r.open || !r.streaming || !r.firstFrameShown) return;
+    event.preventDefault();
+    const delta = Math.max(-900, Math.min(900, Math.round(-event.deltaY * 1.2)));
+    const hdelta = Math.max(-600, Math.min(600, Math.round(-event.deltaX * 1.2)));
+    if (delta || hdelta) remoteQueueInput({ action: 'scroll', delta, hdelta });
+  }
+
+  function openRemoteControl() {
+    if (!sessionReady()) {
+      showToast('Помощник сессии не запущен', 'error');
+      return;
+    }
+    if (!remoteSupported()) {
+      showToast('Обновите агент и помощника сессии на ПК до версии 1.1.9', 'error', 4500);
+      return;
+    }
+    if (state.shotOpen) closeScreenshot();
+    if (state.sheetOpen) showSheet(false);
+    if (state.confirmOpen) hideConfirm();
+    if (state.appsOpen) closeAppsSheet();
+    if (state.hotkeysOpen) closeHotkeysSheet();
+    if (state.files.open) closeFilesSheet();
+    const r = state.remote;
+    r.open = true;
+    r.lastNorm = null;
+    r.pointers.clear();
+    r.gesture = null;
+    r.inputQueue = [];
+    r.streamError = '';
+    r.frameWidth = 0;
+    r.frameHeight = 0;
+    r.received = 0;
+    r.drawn = 0;
+    r.fpsReceived = 0;
+    r.fpsDrawn = 0;
+    r.lastReceived = 0;
+    r.lastDrawn = 0;
+    r.statsAt = performance.now();
+    remoteCtx = null;
+    if (els.remoteCursor) els.remoteCursor.hidden = true;
+    if (els.remoteLoader) {
+      els.remoteLoader.hidden = false;
+      els.remoteLoader.classList.remove('error');
+    }
+    if (els.remoteLoaderText) els.remoteLoaderText.textContent = 'Запускаю трансляцию экрана…';
+    if (els.remoteLoaderSub) els.remoteLoaderSub.textContent = 'Обычно это занимает меньше секунды';
+    if (els.remoteBadge) els.remoteBadge.hidden = true;
+    if (els.remoteText) els.remoteText.value = '';
+    if (els.remoteScroll) els.remoteScroll.scrollTop = 0;
+    renderRemoteHotkeys();
+    if (els.remoteModal) {
+      els.remoteModal.hidden = false;
+      requestAnimationFrame(() => els.remoteModal.classList.add('show'));
+    }
+    remoteStartStats();
+    remoteStartStream();
+    vibrate(15);
+  }
+
+  function closeRemoteControl() {
+    const r = state.remote;
+    if (!r.open) return;
+    r.open = false;
+    stopRemoteStream();
+    if (r.statsTimer) {
+      clearInterval(r.statsTimer);
+      r.statsTimer = null;
+    }
+    r.inputQueue = [];
+    r.pointers.clear();
+    r.gesture = null;
+    r.latestFrame = null;
+    r.lastNorm = null;
+    if (els.remoteText) {
+      els.remoteText.value = '';
+      els.remoteText.blur();
+    }
+    if (els.remoteCursor) els.remoteCursor.hidden = true;
+    if (els.remoteBadge) els.remoteBadge.hidden = true;
+    if (els.remoteModal) {
+      els.remoteModal.classList.remove('show');
+      setTimeout(() => {
+        if (!state.remote.open && els.remoteModal) els.remoteModal.hidden = true;
+      }, 190);
+    }
+    vibrate(8);
+    updateRemoteUi();
   }
 
   async function refreshMonitorState(options = {}) {
@@ -3015,6 +3838,29 @@
       'shotZoomIn',
       'shotZoomReset',
       'shotZoomLevel',
+      'remoteBtn',
+      'remoteModal',
+      'remoteClose',
+      'remoteStatus',
+      'remoteLiveDot',
+      'remoteScroll',
+      'remoteFrame',
+      'remoteCanvas',
+      'remoteCursor',
+      'remoteBadge',
+      'remoteLoader',
+      'remoteLoaderText',
+      'remoteLoaderSub',
+      'remoteLeft',
+      'remoteRight',
+      'remoteDouble',
+      'remoteScrollUp',
+      'remoteScrollDown',
+      'remoteRefresh',
+      'remoteText',
+      'remoteSendText',
+      'remoteKeys',
+      'remoteHotkeys',
       'appsBackdrop',
       'appsSheet',
       'closeApps',
@@ -3113,6 +3959,43 @@
       shotReset();
       vibrate(8);
     });
+
+    els.remoteBtn.addEventListener('click', openRemoteControl);
+    els.remoteClose.addEventListener('click', closeRemoteControl);
+    els.remoteRefresh.addEventListener('click', () => {
+      if (!state.remote.open) return;
+      remoteStartStream();
+      vibrate(8);
+    });
+    els.remoteLeft.addEventListener('click', () => remoteSendClick('left', 1));
+    els.remoteRight.addEventListener('click', () => remoteSendClick('right', 1));
+    els.remoteDouble.addEventListener('click', () => remoteSendClick('left', 2));
+    els.remoteScrollUp.addEventListener('click', () => remoteSendScroll(360, 0));
+    els.remoteScrollDown.addEventListener('click', () => remoteSendScroll(-360, 0));
+    els.remoteSendText.addEventListener('click', remoteSendTextFromInput);
+    els.remoteText.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      if (els.remoteText.value) remoteSendTextFromInput();
+      else remoteSendKey('enter');
+    });
+    els.remoteKeys.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-remote-key]');
+      if (!button || button.disabled) return;
+      remoteSendKey(button.dataset.remoteKey);
+    });
+    els.remoteHotkeys.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-remote-hotkey-id]');
+      if (!button || button.disabled) return;
+      const hotkey = state.hotkeys.find((item) => item.id === button.dataset.remoteHotkeyId);
+      if (hotkey) remoteSendCombo(hotkey.combo);
+    });
+    els.remoteCanvas.addEventListener('pointerdown', onRemotePointerDown);
+    els.remoteCanvas.addEventListener('pointermove', onRemotePointerMove);
+    els.remoteCanvas.addEventListener('pointerup', (event) => onRemotePointerEnd(event, false));
+    els.remoteCanvas.addEventListener('pointercancel', (event) => onRemotePointerEnd(event, true));
+    els.remoteFrame.addEventListener('wheel', onRemoteWheel, { passive: false });
+    els.remoteFrame.addEventListener('contextmenu', (event) => event.preventDefault());
 
     els.shutdownStatus.addEventListener('click', () => openConfirm('abort'));
     document.querySelectorAll('[data-delay]').forEach((button) => {
@@ -3272,9 +4155,14 @@
 
   window.__onAppPause = () => {
     state.appVisible = false;
+    if (state.remote.open) closeRemoteControl();
   };
 
   window.__androidBack = () => {
+    if (state.remote.open) {
+      closeRemoteControl();
+      return true;
+    }
     if (state.shotOpen) {
       closeScreenshot();
       return true;
@@ -3309,7 +4197,7 @@
     renderShutdownTimer();
 
     try {
-      state.currentVersion = Bridge.getVersion() || '1.1.8';
+      state.currentVersion = Bridge.getVersion() || '1.1.9';
       state.currentVersionCode = Number(Bridge.getVersionCode() || 0) || 0;
       els.appVersion.textContent = state.currentVersion;
     } catch (error) {

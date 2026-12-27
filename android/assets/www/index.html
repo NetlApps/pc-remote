@@ -222,6 +222,17 @@
         <span class="tool-sub">экран ПК на телефоне</span>
       </button>
 
+      <button id="remoteBtn" class="tool" type="button" data-session>
+        <span class="tool-icon amber">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5.5 3.6 18.6 11l-5.6 1.5L10.4 18z"></path>
+            <path d="M12.9 12.4 18 18.2"></path>
+          </svg>
+        </span>
+        <span class="tool-title">Управление ПК</span>
+        <span class="tool-sub">курсор, клавиатура, экран</span>
+      </button>
+
       <button id="monitorBtn" class="tool" type="button" data-session>
         <span class="tool-icon indigo">
           <svg id="monitorIconOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -301,7 +312,7 @@
       <p id="btCheckedAt" class="bt-checked-at" hidden></p>
     </section>
 
-    <p class="footer">Домашняя сеть · приложение <span id="appVersion">1.1.8</span></p>
+    <p class="footer">Домашняя сеть · приложение <span id="appVersion">1.1.9</span></p>
   </main>
 
   <div id="sheetBackdrop" class="backdrop" hidden></div>
@@ -356,7 +367,7 @@
       <div id="updateBox" class="settings-section">
         <div class="settings-section-head">
           <h3>Обновления</h3>
-          <span id="currentVersion" class="version-pill">1.1.8</span>
+          <span id="currentVersion" class="version-pill">1.1.9</span>
         </div>
         <p id="updateStatus" class="sheet-note">Проверка выполняется автоматически при запуске</p>
         <button id="checkUpdatesBtn" class="wide-btn ghost" type="button">Проверить обновления</button>
@@ -550,6 +561,77 @@
       <button id="shotMonitorOff" class="primary-btn" type="button">Выключить монитор</button>
     </div>
     <p class="shot-hint">Сведите два пальца или дважды коснитесь снимка, чтобы приблизить</p>
+  </section>
+
+  <section id="remoteModal" class="remote-modal" role="dialog" aria-modal="true" aria-labelledby="remoteTitle" hidden>
+    <header class="remote-head">
+      <div class="remote-head-copy">
+        <span id="remoteLiveDot" class="remote-live-dot" aria-hidden="true"></span>
+        <div>
+          <h3 id="remoteTitle">Управление ПК</h3>
+          <p id="remoteStatus">Подключение…</p>
+        </div>
+      </div>
+      <button id="remoteClose" class="icon-btn small" type="button" aria-label="Выйти из режима управления">✕</button>
+    </header>
+
+    <div id="remoteScroll" class="remote-scroll">
+      <div class="remote-stage">
+        <div id="remoteFrame" class="remote-frame">
+          <canvas id="remoteCanvas" class="remote-canvas" width="960" height="540" aria-label="Экран ПК"></canvas>
+          <div id="remoteCursor" class="remote-cursor" aria-hidden="true" hidden></div>
+          <div id="remoteBadge" class="remote-badge" hidden>0 FPS</div>
+          <div id="remoteLoader" class="remote-loader">
+            <span class="remote-spinner" aria-hidden="true"></span>
+            <strong id="remoteLoaderText">Запускаю трансляцию экрана…</strong>
+            <small id="remoteLoaderSub">Обычно это занимает меньше секунды</small>
+          </div>
+        </div>
+        <p id="remoteHint" class="remote-hint">Касание — клик в точку · свайп одним пальцем — перемещение курсора · два пальца — прокрутка</p>
+      </div>
+
+      <div class="remote-toolbar" role="group" aria-label="Кнопки мыши и прокрутка">
+        <button id="remoteLeft" class="remote-pill" type="button">ЛКМ</button>
+        <button id="remoteRight" class="remote-pill" type="button">ПКМ</button>
+        <button id="remoteDouble" class="remote-pill" type="button">2× клик</button>
+        <button id="remoteScrollUp" class="remote-pill" type="button">▲ Вверх</button>
+        <button id="remoteScrollDown" class="remote-pill" type="button">▼ Вниз</button>
+        <button id="remoteRefresh" class="remote-pill" type="button">Обновить</button>
+      </div>
+
+      <div class="remote-section">
+        <div class="remote-section-head">
+          <span>Клавиатура</span>
+          <small>Текст уйдёт в активное окно на ПК</small>
+        </div>
+        <div class="remote-input-row">
+          <input id="remoteText" class="remote-text-input" type="text" maxlength="1500" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Введите текст для ПК…" enterkeyhint="send">
+          <button id="remoteSendText" class="primary-btn remote-send-btn" type="button">Ввести</button>
+        </div>
+        <div id="remoteKeys" class="remote-key-grid" role="group" aria-label="Специальные клавиши">
+          <button class="remote-key" type="button" data-remote-key="esc">Esc</button>
+          <button class="remote-key" type="button" data-remote-key="tab">Tab</button>
+          <button class="remote-key" type="button" data-remote-key="enter">Enter</button>
+          <button class="remote-key" type="button" data-remote-key="backspace" aria-label="Backspace">⌫</button>
+          <button class="remote-key" type="button" data-remote-key="delete">Del</button>
+          <button class="remote-key" type="button" data-remote-key="up" aria-label="Стрелка вверх">↑</button>
+          <button class="remote-key" type="button" data-remote-key="left" aria-label="Стрелка влево">←</button>
+          <button class="remote-key" type="button" data-remote-key="down" aria-label="Стрелка вниз">↓</button>
+          <button class="remote-key" type="button" data-remote-key="right" aria-label="Стрелка вправо">→</button>
+          <button class="remote-key" type="button" data-remote-key="space">Пробел</button>
+        </div>
+      </div>
+
+      <div class="remote-section">
+        <div class="remote-section-head">
+          <span>Горячие клавиши</span>
+          <small>Работают, пока открыт режим управления</small>
+        </div>
+        <div id="remoteHotkeys" class="remote-hotkeys"></div>
+      </div>
+
+      <p class="remote-footnote">Трансляция экрана и ввод работают только в этом режиме. При выходе поток сразу останавливается.</p>
+    </div>
   </section>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>

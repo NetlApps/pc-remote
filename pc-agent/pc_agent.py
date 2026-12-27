@@ -32,7 +32,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-APP_VERSION = "1.1.8"
+APP_VERSION = "1.1.9"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_PATH = os.path.join(BASE_DIR, "pc_agent.log")
@@ -650,6 +650,69 @@ class AgentHandler(BaseHTTPRequestHandler):
             if connection is not None:
                 connection.close()
 
+    def proxy_stream(self, path_query, timeout=20):
+        connection = None
+        started = False
+        try:
+            connection = self.session_connection(timeout=timeout)
+            connection.request(
+                "GET",
+                path_query,
+                headers={
+                    "Accept": "multipart/x-mixed-replace",
+                    "X-Session-Secret": session_secret(),
+                },
+            )
+            response = connection.getresponse()
+            if response.status != 200:
+                raw = response.read(65536)
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                    if not isinstance(data, dict):
+                        raise ValueError("bad stream error payload")
+                except (ValueError, UnicodeDecodeError):
+                    data = {"ok": False, "error": "Помощник не смог открыть поток экрана"}
+                self.send_json(response.status, data)
+                return
+            self.close_connection = True
+            self.send_response(200)
+            started = True
+            self.send_cors()
+            for header in (
+                "Content-Type",
+                "X-Frame-Width",
+                "X-Frame-Height",
+                "X-Screen-X",
+                "X-Screen-Y",
+                "X-Screen-Width",
+                "X-Screen-Height",
+                "X-Capture-Backend",
+                "X-Target-FPS",
+            ):
+                value = response.getheader(header)
+                if value:
+                    self.send_header(header, value)
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            while True:
+                chunk = response.read1(16384)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, http.client.HTTPException) as error:
+            log.info("Поток экрана остановлен: %s", error)
+            if not started:
+                try:
+                    self.send_json(503, {"ok": False, "error": "Помощник сессии недоступен"})
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            if connection is not None:
+                connection.close()
+
     def proxy_upload(self, path_query):
         length_header = self.headers.get("Content-Length")
         if length_header is None:
@@ -811,6 +874,16 @@ class AgentHandler(BaseHTTPRequestHandler):
             self.proxy("GET", "/screenshot", timeout=45)
             return
 
+        if path == "/screen/info" and method == "GET":
+            self.proxy("GET", "/screen/info", timeout=15)
+            return
+
+        if path == "/screen/stream" and method == "GET":
+            log.info("Трансляция экрана для %s", client)
+            target = path + (("?" + parsed.query) if parsed.query else "")
+            self.proxy_stream(target)
+            return
+
         if path == "/files" and method == "GET":
             log.info("Список файлов с %s", client)
             target = path + (("?" + parsed.query) if parsed.query else "")
@@ -858,6 +931,7 @@ class AgentHandler(BaseHTTPRequestHandler):
             "/bt",
             "/warp",
             "/cloudflare",
+            "/input",
         ):
             try:
                 payload = self.read_json_body()
@@ -874,6 +948,7 @@ class AgentHandler(BaseHTTPRequestHandler):
                 "/bt": 40,
                 "/warp": 25,
                 "/cloudflare": 45,
+                "/input": 12,
             }
             log.info("Команда %s с %s", path, client)
             self.proxy("POST", path, payload=payload, timeout=timeouts[path])
